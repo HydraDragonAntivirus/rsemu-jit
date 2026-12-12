@@ -17,4 +17,9 @@ jobs:
     uses: rsemu/.github/.github/workflows/crate-ci.yml@master
     with:
       no-std-features: jit
+      # The arm64 backend's executed differential against the IR interpreter
+      # (`arm64::tests::executed`) and the dispatcher's tests that attach a
+      # host backend: on x86-64 the first compiles to nothing and the second
+      # attaches the x86 one. Moved from rsemu's aarch64-jit workflow.
+      arm64-tests: cargo test --release --all-features
 
