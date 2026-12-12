@@ -37,6 +37,14 @@ exclude = [
 rsemu-core = { version = "0.2", default-features = false }
 rsemu-ir = { version = "0.2", default-features = false }
 
+[dev-dependencies]
+# The frontend `jit_dispatch` translates: a RISC-V hart and its lifter, so the
+# benchmark has real guest code to dispatch, and the hart's own translated
+# engines for the rows that run a whole core. The hart's `jit` reaches back into
+# this crate, which Cargo allows for a dev-dependency; only `jit_dispatch` uses
+# it.
+rsemu-cpu-riscv = { version = "0.2", default-features = false, features = ["std", "cpu-riscv-lift", "jit", "jit-x86", "jit-arm64"] }
+
 [features]
 # `std` is a default feature, as in rsemu: `--no-default-features` is the
 # `no_std` build. A dependent names exactly the components it wants; every
@@ -161,6 +169,16 @@ jit-x86 = ["jit", "std", "rsemu-ir/ir"]
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
 std = ["rsemu-core/std", "rsemu-ir/std"]
+
+[[bench]]
+# What the software TLB and the block cache bought, measured one mechanism at a
+# time (ROADMAP.md §9.1), over the RISC-V frontend (the dev-dependency on
+# `rsemu-cpu-riscv`). `harness = false` because libtest's bench harness is
+# nightly-only and this project is stable. Moved here from rsemu with the split
+# (docs/split/design.md §1.3, the `benches/` row).
+name             = "jit_dispatch"
+harness          = false
+required-features = ["jit", "std"]
 
 [lints.rust]
 # Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
