@@ -10,6 +10,14 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.1](https://github.com/rsemu/rsemu-jit/compare/v0.2.0...v0.2.1) - 2026-12-12
+
+### Other
+
+- take the binary-translation and A64 code-generation notes from rsemu
+- run the arm64 backend's tests on a native aarch64 runner
+- point the usage snippet at the 0.2 series
+- move the jit_dispatch bench here from rsemu
 ## [0.2.0](https://github.com/rsemu/rsemu-jit/compare/v0.1.0...v0.2.0) - 2026-12-11
 
 ### Other
