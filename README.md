@@ -18,34 +18,51 @@ browser frontend over all of them.
 
 ```toml
 [dependencies]
-rsemu-core = { version = "0.2", features = ["std"] }
-rsemu-jit = { version = "0.2", features = ["std"] }
+rsemu-ir = "0.2"
+rsemu-jit = "0.2"
 ```
 
-A device family is used through `rsemu_core::machine::Catalog`:
+The block cache uses the guest program counter and a CPU-specific
+translation key. This example caches a block that exits immediately,
+then invalidates it as a CPU would after a write to the same page.
 
-```rust,ignore
-let mut catalog = rsemu_core::machine::Catalog::new();
-rsemu_jit::register(&mut catalog)?;
+```rust
+use rsemu_ir::BlockBuilder;
+use rsemu_jit::BlockCache;
+
+fn main() {
+    let mut block = BlockBuilder::new(0x1000, 0);
+    block.exit_tb();
+
+    let mut cache = BlockCache::new();
+    let id = cache.insert(0x1000, 0, 0x1000, 1, block.finish());
+    assert_eq!(cache.lookup(0x1000, 0), Some(id));
+    assert_eq!(cache.invalidate_page(0x1004), 1);
+    assert!(cache.lookup(0x1000, 0).is_none());
+}
 ```
 
-Every component is a Cargo feature, with the same name as in `rsemu`. This
-crate's own: `jit`, `jit-arm64`, `jit-wasm`, `jit-x86`. A feature that names a component of another rsemu
-crate turns that crate on with it. `std` is a default feature;
-`--no-default-features` is the `no_std + alloc` build.
-
-Depends on: `rsemu-core`, `rsemu-ir`.
+The default features are `jit` and `std`. Select a code generator with
+`jit-x86` (Linux x86-64), `jit-arm64` or `jit-wasm`. The cache and
+dispatcher can also run with the IR interpreter.
 
 ## Developing
 
-The rsemu crates are developed side by side, without a Cargo workspace. Clone
-[rsemu-dev](https://github.com/rsemu/rsemu-dev) and run its `clone-all.sh` and
-`gen-patch.py`: they check out every crate next to each other and write a
-`.cargo/config.toml` in the parent directory whose `[patch.crates-io]` points
-each `rsemu-*` dependency at its local checkout.
+Clone [rsemu-dev](https://github.com/rsemu/rsemu-dev) and run these commands
+from its root.
 
-Design rules, provenance rules and commit conventions are rsemu's:
-[CLAUDE.md](https://github.com/rsemu/rsemu/blob/master/CLAUDE.md).
+```sh
+./clone-all.sh
+cd crates/rsemu-jit
+cargo test --all-features
+```
+
+The script checks out the crates side by side and writes
+`crates/.cargo/config.toml`. Run Cargo inside the crate directory to use
+the local dependencies. Each checkout has its own Git history.
+
+See [the project guidelines](https://github.com/rsemu/rsemu/blob/master/CLAUDE.md)
+for design rules, source provenance and commit conventions.
 
 ## License
 
