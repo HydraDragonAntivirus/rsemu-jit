@@ -130,8 +130,11 @@
 //!
 //! # Soundness under threads
 //!
-//! The TLB's fast path does **not** take the address space's read guard, which
-//! is most of what it buys. That is sound exactly as far as the safe-point
+//! Direct RAM hits skip the address space's read guard. [`Tlb::write`]
+//! routes non-debug stores through the space when its exclusive monitor is
+//! shared, so these hits take the same guards as uncached stores.
+//!
+//! Direct access is sound exactly as far as the safe-point
 //! protocol reaches: a retopology from another thread must stop the world
 //! ([`SafePoint::request`](rsemu_core::sched::SafePoint::request)) so that
 //! every CPU has left its block before the mapping moves, and every CPU calls

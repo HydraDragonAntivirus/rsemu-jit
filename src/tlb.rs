@@ -26,7 +26,7 @@
 //! uncacheable and takes the slow path forever — which is the roadmap's "IO
 //! slot" doing the job it exists for.
 //!
-//! # Why a hit is allowed to skip the space's read guard
+//! # When a hit can skip the space's read guard
 //!
 //! [`AddressSpace::read`] takes the topology read guard, walks the dispatch
 //! table to a [`FlatEntry`](rsemu_core::space::FlatEntry), checks permissions
@@ -35,7 +35,11 @@
 //! only. Every earlier step was performed once, at fill time, and is valid
 //! until the topology generation changes — which is what [`Epoch`] carries and
 //! [`Tlb::sync`] acts on. Under threads that is sound as far as the safe-point
-//! protocol reaches; the module docs say where the line is.
+//! protocol reaches, as the module docs explain.
+//!
+//! A cached [`Tlb::write`] still goes through the address space for ordinary
+//! stores once its exclusive monitor is shared. The mapping can be cached,
+//! but each transfer must take the same guard as a conditional store.
 //!
 //! # Exactness
 //!
@@ -254,7 +258,8 @@ impl Entry {
 /// that assert a page was cached rather than that it happened to be fast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TlbStats {
-    /// Accesses served entirely from an entry.
+    /// Accesses matching a cached RAM entry, including shared writes
+    /// routed through the space to participate in its monitor protocol.
     pub hits: u64,
     /// Accesses whose page had no entry.
     pub misses: u64,
@@ -531,32 +536,24 @@ impl Tlb {
     /// Write the low `width` bytes of `value` at guest address `addr`, whose
     /// physical address is `phys`.
     ///
-    /// # The reservation a hit still has to break
+    /// # Reservations on a hit
     ///
-    /// A hit skips the permission check, the constraint check and the flat-view
-    /// walk, and every one of those is safe because [`Tlb::fill`] performed it
-    /// once. The [`ExclusiveMonitor`] is **not** in that list: a reservation is
-    /// taken and broken while entries live, so a store served from one owes the
-    /// monitor exactly what a store through [`AddressSpace::write`] owes it —
-    /// told on both sides of the transfer, and not at all for a debug access.
-    /// `core::space::monitor`'s *the transfer is the window* is the argument
-    /// for the pair; this is the second place that has to obey it.
+    /// A cached translation can outlive a reservation or the arrival of
+    /// another core. Check [`ExclusiveMonitor::is_shared`] at each guest
+    /// store. In shared mode [`AddressSpace::write`] guards the physical
+    /// RAM transfer against concurrent reservations and conditional stores.
+    /// Notifications before and after a direct write alone would still
+    /// allow the bytes to change during a conditional store.
     ///
-    /// It was missing here for as long as this path existed, and the reason it
-    /// was never a wrong answer is that **nothing in production calls this
-    /// method**: a core with a shadow reaches it as generated code, through
-    /// [`Tlb::fast_set`] and [`Tlb::note_fast_store`], and pays the monitor in
-    /// its own `note_fast_store` (`cpu::arm::a64::exec` has the test). The two
-    /// backend test harnesses are the only callers. That makes this a
-    /// correctness repair rather than a fix, and it is worth making because the
-    /// module's own claim is that a hit is bit-identical to the slow path.
+    /// A solo hit writes directly and notifies the monitor on both sides
+    /// of the transfer. Debug writes leave reservations untouched.
     ///
     /// # Errors
     ///
     /// Exactly what [`AddressSpace::write`] would have said.
     ///
     /// [`AddressSpace::write`]: rsemu_core::space::AddressSpace::write
-    /// [`ExclusiveMonitor`]: rsemu_core::space::ExclusiveMonitor
+    /// [`ExclusiveMonitor::is_shared`]: rsemu_core::space::ExclusiveMonitor::is_shared
     pub fn write(
         &mut self,
         addr: u64,
@@ -577,9 +574,6 @@ impl Tlb {
                 endian,
             } => {
                 self.stats.hits += 1;
-                // As the read: the value goes straight to the store, which
-                // has had a width-typed entry point since the address space's
-                // own store path stopped staging bytes.
                 if attrs.debug {
                     return self.stores[store].write_value(offset, width, value, endian);
                 }
@@ -587,6 +581,9 @@ impl Tlb {
                 // path hands the space and what a sibling core's reservation
                 // was taken on.
                 let monitor = self.space.monitor();
+                if monitor.is_shared() {
+                    return self.space.write(phys, width, value, attrs);
+                }
                 monitor.note_store(phys, width.bytes());
                 let res = self.stores[store].write_value(offset, width, value, endian);
                 monitor.note_store(phys, width.bytes());

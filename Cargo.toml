@@ -34,7 +34,7 @@ exclude = [
 ]
 
 [dependencies]
-rsemu-core = { version = "0.2", default-features = false, optional = true }
+rsemu-core = { version = "0.2.6", default-features = false, optional = true }
 rsemu-ir = { version = "0.2", default-features = false, optional = true }
 
 [dev-dependencies]

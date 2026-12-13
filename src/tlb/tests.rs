@@ -297,6 +297,66 @@ fn a_store_served_from_an_entry_breaks_a_reservation_over_its_bytes() {
     assert!(slot.holds(), "a debug write leaves the reservation alone");
 }
 
+/// A second core can arrive after the entry was filled. Holding the
+/// topology lock makes the shared write path observable without relying
+/// on a race between two host threads.
+#[test]
+fn a_cached_store_uses_the_space_when_the_monitor_becomes_shared() {
+    use rsemu_core::space::MonitorSlot;
+
+    let (mut tlb, ram) = tlb();
+    let space = Arc::clone(tlb.space());
+    let phys = BASE + 0x2040;
+    let addr = 0x4010_0040;
+    let ctx = Context {
+        translating: true,
+        ..BARE
+    };
+    let first = MonitorSlot::new(Arc::clone(&space), 4).unwrap();
+    tlb.write(addr, phys, Width::U32, 1, ctx, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(tlb.stats().misses, 1);
+
+    // A solo hit still uses the cached addend and breaks the reservation.
+    first.reserve(phys);
+    {
+        let _changing = space.topology();
+        tlb.write(addr, phys, Width::U32, 2, ctx, MemAttrs::DEFAULT)
+            .unwrap();
+    }
+    assert!(!first.holds());
+
+    let second = MonitorSlot::new(Arc::clone(&space), 4).unwrap();
+    assert!(space.monitor().is_shared());
+    second.reserve(phys);
+    {
+        let _changing = space.topology();
+        assert_eq!(
+            tlb.write(addr, phys, Width::U32, 3, ctx, MemAttrs::DEFAULT),
+            Err(BusError::Retry),
+        );
+        assert_eq!(ram.read_u8(phys - BASE), Ok(2));
+        assert!(
+            second.holds(),
+            "a refused access must leave the claim alone"
+        );
+
+        // Debug writes remain direct, even in shared mode.
+        tlb.write(addr, phys, Width::U32, 4, ctx, MemAttrs::DEBUG)
+            .unwrap();
+        assert_eq!(ram.read_u8(phys - BASE), Ok(4));
+        assert!(second.holds());
+    }
+
+    tlb.write(addr, phys, Width::U32, 5, ctx, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(ram.read_u8(phys - BASE), Ok(5));
+    assert!(!second.holds(), "the retry wrote to the physical address");
+    assert_eq!(tlb.stats().hits, 4);
+    assert_eq!(tlb.stats().slow, 0);
+    assert_eq!(tlb.stats().misses, 1);
+}
+
 #[test]
 fn a_write_through_the_fast_path_marks_the_store_dirty() {
     let (mut tlb, ram) = tlb();
