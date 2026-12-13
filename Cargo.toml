@@ -34,8 +34,8 @@ exclude = [
 ]
 
 [dependencies]
-rsemu-core = { version = "0.2", default-features = false }
-rsemu-ir = { version = "0.2", default-features = false }
+rsemu-core = { version = "0.2", default-features = false, optional = true }
+rsemu-ir = { version = "0.2", default-features = false, optional = true }
 
 [dev-dependencies]
 # The frontend `jit_dispatch` translates: a RISC-V hart and its lifter, so the
@@ -69,7 +69,7 @@ default = ["std", "jit"]
 # and therefore no `unsafe` and no `std`: it is `no_std + alloc` like the IR it
 # serves, so §11's bare-metal row gets the cache too. The `std` line moves in
 # the file that needs it, when one does. Needs `ir`; adds no dependencies.
-jit = ["rsemu-ir/ir"]
+jit = ["dep:rsemu-core", "dep:rsemu-ir", "rsemu-ir/ir"]
 
 # The aarch64 host code generator (src/jit/arm64): ROADMAP.md §9's second
 # backend, and the reason `engine = "jit-host"` stops being a synonym for the
@@ -168,7 +168,7 @@ jit-x86 = ["jit", "std", "rsemu-ir/ir"]
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-ir/std"]
+std = ["rsemu-core?/std", "rsemu-ir?/std"]
 
 [[bench]]
 # What the software TLB and the block cache bought, measured one mechanism at a

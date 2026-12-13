@@ -1,5 +1,8 @@
 //! The translation runtime: the software TLB, the block cache, block chaining
 //! and self-modifying-code detection.
+
+// Keep the summary when this component is disabled. The links below need its API.
+#![cfg(feature = "jit")]
 //!
 //! `ROADMAP.md` §9.1 closes with the list of *"the mechanisms that actually
 //! produce speed"*, and is unusually direct about the order:
@@ -143,7 +146,6 @@
 //! [`x86::buf`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/x86/buf/index.html
 //! [`x86::rt`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/x86/rt/index.html
 
-#![cfg(feature = "jit")]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
