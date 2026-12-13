@@ -779,7 +779,7 @@ fn summary(range: &[Event]) -> Option<Event> {
 /// [`Opcode::GET_SLOT`] whose slot no boundary *ahead of it* binds, because
 /// control flow is forward only and so the pending boundary is among those,
 /// and the call would then have found nothing to publish.
-fn reads_in_place(block: &Block, slots: Slots) -> Vec<bool> {
+fn reads_in_place(block: &Block, slots: Slots, slot_read_end: usize) -> Vec<bool> {
     let insts = block.insts();
     let mut out = vec![false; insts.len()];
     if slots != Slots::InPlace {
@@ -788,7 +788,10 @@ fn reads_in_place(block: &Block, slots: Slots) -> Vec<bool> {
     // The slots bound so far, sorted. A sorted `Vec` rather than a map:
     // nothing may hash where the answer decides what code is emitted.
     let mut bound: Vec<u16> = Vec::new();
-    for (i, inst) in insts.iter().enumerate() {
+    // Slot reads tend to be hoisted to the start of a trace. A later
+    // boundary can have a large live map, but none of its bindings can
+    // shadow a read that has already happened.
+    for (i, inst) in insts[..slot_read_end].iter().enumerate() {
         match inst.op {
             Opcode::INSN_START => {
                 if let Some(mark) = block.marks().get(inst.aux as usize) {
@@ -900,6 +903,7 @@ impl<'a> Compiler<'a> {
         // block it runs and does not clear it: a frame slot read before this
         // block wrote it would be an earlier block's value, where the
         // interpreter would answer zero.
+        let mut slot_read_end = 0;
         let mut defined = vec![false; block.temp_count()];
         for i in 0..block.insts().len() {
             if block
@@ -910,13 +914,16 @@ impl<'a> Compiler<'a> {
                 return Err(Refusal::Shape("a temporary is read before it is assigned"));
             }
             let inst = &block.insts()[i];
+            if inst.op == Opcode::GET_SLOT {
+                slot_read_end = i + 1;
+            }
             for dst in [inst.dst, inst.dst2].into_iter().flatten() {
                 if let Some(slot) = defined.get_mut(dst.index()) {
                     *slot = true;
                 }
             }
         }
-        let in_place = reads_in_place(block, slots);
+        let in_place = reads_in_place(block, slots, slot_read_end);
         let plan = plan(block, &in_place)?;
         let alloc = match regs {
             Regs::Frame => Allocation::none(block),

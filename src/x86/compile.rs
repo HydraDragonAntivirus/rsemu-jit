@@ -1173,7 +1173,7 @@ fn summary(range: &[Event]) -> Option<Event> {
 /// runs; the first two are where they were and the third is past every read.
 /// So `plan` does not end a region at one, and the allocator is not told it
 /// is a call.
-fn reads_in_place(block: &Block, slots: Slots) -> Vec<bool> {
+fn reads_in_place(block: &Block, slots: Slots, slot_read_end: usize) -> Vec<bool> {
     let insts = block.insts();
     let mut out = vec![false; insts.len()];
     if slots != Slots::InPlace {
@@ -1183,7 +1183,10 @@ fn reads_in_place(block: &Block, slots: Slots) -> Vec<bool> {
     // block binds a few dozen at most, and nothing may hash where the answer
     // decides what code is emitted (`ROADMAP.md` §0).
     let mut bound: Vec<u16> = Vec::new();
-    for (i, inst) in insts.iter().enumerate() {
+    // Slot reads tend to be hoisted to the start of a trace. A later
+    // boundary can have a large live map, but none of its bindings can
+    // shadow a read that has already happened.
+    for (i, inst) in insts[..slot_read_end].iter().enumerate() {
         match inst.op {
             Opcode::INSN_START => {
                 if let Some(mark) = block.marks().get(inst.aux as usize) {
@@ -1410,6 +1413,7 @@ impl<'a> Compiler<'a> {
         // instead, exactly as for an op with no lowering. It costs one
         // `Vec<bool>` per *translation*, of which a nine-hundred-second `pc64`
         // boot makes 145 060 against 368 M block executions.
+        let mut slot_read_end = 0;
         let mut defined = vec![false; block.temp_count()];
         for i in 0..block.insts().len() {
             if block
@@ -1420,13 +1424,16 @@ impl<'a> Compiler<'a> {
                 return Err(Refusal::Shape("a temporary is read before it is assigned"));
             }
             let inst = &block.insts()[i];
+            if inst.op == Opcode::GET_SLOT {
+                slot_read_end = i + 1;
+            }
             for dst in [inst.dst, inst.dst2].into_iter().flatten() {
                 if let Some(slot) = defined.get_mut(dst.index()) {
                     *slot = true;
                 }
             }
         }
-        let in_place = reads_in_place(block, slots);
+        let in_place = reads_in_place(block, slots, slot_read_end);
         // Which loads defer their bookkeeping, and each load's place among
         // its guest instruction's loads.
         let mut deferred = vec![false; block.insts().len()];

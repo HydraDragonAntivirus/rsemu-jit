@@ -118,6 +118,16 @@
 //! cargo bench --features jit-x86 --bench jit_dispatch
 //! cargo bench --features jit-x86 --bench jit_dispatch -- --insns 20000000
 //! ```
+//!
+//! To isolate native code generation, lift the first block of each program
+//! once and compile it repeatedly with linear scan and in-place slot reads.
+//! This includes construction and disposal of a compiled block. It excludes
+//! lifting, cache lookup, installation in executable memory and execution.
+//! The Arm64 encoder can run on an x86-64 host.
+//!
+//! ```text
+//! cargo bench --features jit-x86,jit-arm64 --bench jit_dispatch -- --compile-only
+//! ```
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -142,6 +152,9 @@ const DATA: u64 = 4096;
 
 fn main() {
     let args = Args::parse(std::env::args().skip(1));
+    if args.compile_only {
+        return codegen(args.reps);
+    }
     println!(
         "rsemu jit benchmark — {} guest instructions per run, best of {}\n",
         args.insns, args.reps
@@ -238,6 +251,66 @@ fn main() {
     );
     println!();
     quantum(args.reps, args.insns);
+}
+
+/// Nanoseconds per compilation, with the IR and machine code sizes for
+/// checking that two runs did the same work.
+#[cfg(any(
+    feature = "jit-arm64",
+    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64")
+))]
+fn codegen(reps: usize) {
+    use std::hint::black_box;
+
+    println!("backend shape workload ir-ops code-bytes ns/block");
+    for shape in [Shape::BasicBlock, Shape::Trace] {
+        for w in workloads() {
+            let (space, _) = machine(&w);
+            let mut lifter = Lifter::new(space, shape);
+            let block = <Lifter as Frontend<BenchHost>>::translate(&mut lifter, BASE)
+                .expect("the workload lifts")
+                .block;
+            let ops = block.insts().len();
+            // Long traces need fewer compilations to fill a timing sample.
+            let count = (250_000 / ops).max(1);
+            let measure = |arch: &str, compile: &dyn Fn() -> usize| {
+                let bytes = compile();
+                let took = best(reps, || {
+                    let start = Instant::now();
+                    for _ in 0..count {
+                        black_box(compile());
+                    }
+                    start.elapsed()
+                });
+                let ns = took.as_nanos() as f64 / count as f64;
+                println!("{arch} {shape:?} {} {ops} {bytes} {ns:.1}", w.name);
+            };
+            #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+            measure("x86", &|| {
+                use rsemu_jit::x86::{Regs, Slots, compile_for};
+                compile_for(black_box(&block), Regs::Scan, Slots::InPlace)
+                    .expect("the workload compiles")
+                    .code()
+                    .len()
+            });
+            #[cfg(feature = "jit-arm64")]
+            measure("arm64", &|| {
+                use rsemu_jit::arm64::{Regs, Slots, compile_for};
+                compile_for(black_box(&block), Regs::Scan, Slots::InPlace)
+                    .expect("the workload compiles")
+                    .code()
+                    .len()
+            });
+        }
+    }
+}
+
+#[cfg(not(any(
+    feature = "jit-arm64",
+    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64")
+)))]
+fn codegen(_: usize) {
+    eprintln!("--compile-only needs jit-arm64 or jit-x86 on x86-64 Linux");
 }
 
 // ---------------------------------------------------------------------------
@@ -931,6 +1004,7 @@ impl FastMem for BenchHost {
 struct Args {
     insns: u64,
     reps: usize,
+    compile_only: bool,
 }
 
 impl Args {
@@ -938,10 +1012,12 @@ impl Args {
         let mut out = Args {
             insns: 5_000_000,
             reps: 3,
+            compile_only: false,
         };
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--compile-only" => out.compile_only = true,
                 "--insns" => {
                     if let Some(v) = args.next().and_then(|v| v.parse().ok()) {
                         out.insns = v;

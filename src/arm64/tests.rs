@@ -755,6 +755,35 @@ fn a_block_that_holds_many_values_across_calls() -> Block {
 }
 
 #[test]
+fn only_bindings_before_the_last_slot_read_can_shadow_it() {
+    use super::compile::{Slots, compile_for};
+
+    for (slot, in_place) in [(RegSlot(1), false), (RegSlot(2), true)] {
+        let mut b = BlockBuilder::new(BASE, 0);
+        let one = b.imm(Type::I64, Const::Int(1));
+        b.insn_start(InsnStart {
+            pc: BASE,
+            next_pc: BASE + 4,
+            ticks: 0,
+            live: vec![(RegSlot(1), one)],
+        });
+        b.charge(1);
+        let read = b.get_slot(Type::I64, slot);
+        b.insn_start(InsnStart {
+            pc: BASE + 4,
+            next_pc: BASE + 4,
+            ticks: 1,
+            live: vec![(RegSlot(1), one), (RegSlot(2), read)],
+        });
+        b.exit_tb();
+        let block = b.finish();
+        rsemu_ir::verify(&block).expect("the block verifies");
+        let compiled = compile_for(&block, Regs::Scan, Slots::InPlace).expect("it compiles");
+        assert_eq!(compiled.reads_slots_in_place(), in_place);
+    }
+}
+
+#[test]
 fn the_allocator_actually_places_values_in_registers() {
     // The banks are handed to `linear_scan` by number, and a bank that was
     // empty or wrong would produce a correct backend with every temporary in
