@@ -29,9 +29,9 @@
 //! # Why a hit is allowed to skip the space's read guard
 //!
 //! [`AddressSpace::read`] takes the topology read guard, walks the dispatch
-//! table to a [`FlatEntry`](crate::core::space::FlatEntry), checks permissions
+//! table to a [`FlatEntry`](rsemu_core::space::FlatEntry), checks permissions
 //! and constraints, and then copies bytes out of a
-//! [`RamStore`](crate::core::space::RamStore). A hit here does the last step
+//! [`RamStore`](rsemu_core::space::RamStore). A hit here does the last step
 //! only. Every earlier step was performed once, at fill time, and is valid
 //! until the topology generation changes — which is what [`Epoch`] carries and
 //! [`Tlb::sync`] acts on. Under threads that is sound as far as the safe-point
@@ -43,7 +43,7 @@
 //! its errors, or the cache is a source of divergence rather than speed. The
 //! fill conditions exist to make that provable rather than likely:
 //! permissions are checked at fill time against the same
-//! [`Perms`](crate::core::space::Perms) bits [`FlatLeaf::read`] checks;
+//! [`Perms`](rsemu_core::space::Perms) bits [`FlatLeaf::read`] checks;
 //! constraints must be permissive, so there is no width or alignment rule left
 //! to apply; the region's byte order travels in the entry and the same
 //! [`Endian::load`] assembles the value; and an access that would cross the
@@ -60,21 +60,21 @@
 //! wants a TLB indexed on physical addresses more than it wants this one. A
 //! core that needs the bit calls the address space.
 //!
-//! [`AddressSpace::read`]: crate::core::space::AddressSpace::read
-//! [`AccessConstraints::drives_data_bus`]: crate::core::space::AccessConstraints::drives_data_bus
-//! [`FlatLeaf::read`]: crate::core::space::FlatLeaf::read
+//! [`AddressSpace::read`]: rsemu_core::space::AddressSpace::read
+//! [`AccessConstraints::drives_data_bus`]: rsemu_core::space::AccessConstraints::drives_data_bus
+//! [`FlatLeaf::read`]: rsemu_core::space::FlatLeaf::read
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::space::{
+use rsemu_core::space::{
     AccessConstraints, AddressSpace, EntryKind, FlatTarget, MemAttrs, MemResult, Perms, RamStore,
     SpaceView,
 };
-use crate::core::value::{Endian, Width};
-use crate::ir::AccessKind;
+use rsemu_core::value::{Endian, Width};
+use rsemu_ir::AccessKind;
 
 /// The translation granule this TLB indexes by, in bytes.
 ///
@@ -98,7 +98,7 @@ pub const DEFAULT_ENTRIES: u64 = 4096;
 ///
 /// Both are read from things that already exist rather than maintained here:
 /// [`topology`](Epoch::topology) is
-/// [`AddressSpace::generation`](crate::core::space::AddressSpace::generation),
+/// [`AddressSpace::generation`](rsemu_core::space::AddressSpace::generation),
 /// and [`translation`](Epoch::translation) is the guest MMU's own counter —
 /// `Csrs::translation_gen` on RISC-V, the one `cpu::riscv::lift`'s
 /// `Origin::Paged` already folds into a block's key. The module docs have the
@@ -146,7 +146,7 @@ pub struct Context {
     /// Separates a bare-mode access at some number from a translated access at
     /// the same number, which is the [`Origin`] distinction one level down.
     ///
-    /// [`Origin`]: crate::cpu::riscv::lift::Origin
+    /// [`Origin`]: https://docs.rs/rsemu-cpu-riscv/latest/rsemu_cpu_riscv/lift/enum.Origin.html
     pub translating: bool,
 }
 
@@ -207,7 +207,7 @@ struct Entry {
     /// meaningless.
     ///
     /// Reading through it is the JIT code buffer's obligation, stated in
-    /// [`RamStore::host_ptr`](crate::core::space::RamStore::host_ptr).
+    /// [`RamStore::host_ptr`](rsemu_core::space::RamStore::host_ptr).
     ///
     /// **Writing through it is allowed only for the store set, and only with
     /// [`Tlb::note_fast_store`] called after.** That method marks the
@@ -371,7 +371,7 @@ impl Tlb {
     /// matter.
     ///
     /// Called at a block boundary — the same place a CPU checks its
-    /// [`ExitFlag`](crate::core::sched::ExitFlag) — so that a stop-the-world
+    /// [`ExitFlag`](rsemu_core::sched::ExitFlag) — so that a stop-the-world
     /// retopology or an `SFENCE.VMA` is observed before the next access, not
     /// after it. Returns whether anything was thrown away.
     ///
@@ -478,14 +478,14 @@ impl Tlb {
     /// `phys` equals `addr` when translation is off. `kind` selects the set,
     /// and [`AccessKind::Store`] takes the slow path rather than reading out
     /// of the store set: a store entry was admitted on
-    /// [`Perms::WRITE`](crate::core::space::Perms::WRITE) alone, so serving a
+    /// [`Perms::WRITE`](rsemu_core::space::Perms::WRITE) alone, so serving a
     /// read from one would answer where a write-only mapping must refuse.
     ///
     /// # Errors
     ///
     /// Exactly what [`AddressSpace::read`] would have said.
     ///
-    /// [`AddressSpace::read`]: crate::core::space::AddressSpace::read
+    /// [`AddressSpace::read`]: rsemu_core::space::AddressSpace::read
     pub fn read(
         &mut self,
         kind: AccessKind,
@@ -555,8 +555,8 @@ impl Tlb {
     ///
     /// Exactly what [`AddressSpace::write`] would have said.
     ///
-    /// [`AddressSpace::write`]: crate::core::space::AddressSpace::write
-    /// [`ExclusiveMonitor`]: crate::core::space::ExclusiveMonitor
+    /// [`AddressSpace::write`]: rsemu_core::space::AddressSpace::write
+    /// [`ExclusiveMonitor`]: rsemu_core::space::ExclusiveMonitor
     pub fn write(
         &mut self,
         addr: u64,
@@ -621,17 +621,17 @@ impl Tlb {
     /// * The leaf must not **repeat**: a mirrored window wraps its offset
     ///   partway through, and an addend cannot express that.
     /// * The mapping must permit the direction, and a fetch is checked for
-    ///   [`Perms::EXEC`](crate::core::space::Perms::EXEC) rather than `READ` —
+    ///   [`Perms::EXEC`](rsemu_core::space::Perms::EXEC) rather than `READ` —
     ///   matching the slow path exactly is the requirement, and the slow path
     ///   enforces execute permission against a read carrying
-    ///   [`AccessPurpose::FETCH`](crate::core::space::AccessPurpose::FETCH).
+    ///   [`AccessPurpose::FETCH`](rsemu_core::space::AccessPurpose::FETCH).
     /// * The constraints must be permissive, so no width, alignment,
     ///   secure-only or privileged-only rule survives to be skipped.
     ///
     /// Anything else is remembered as uncacheable, which costs one entry and
     /// saves re-probing the flat view on every access to an MMIO page.
     ///
-    /// [`is_direct_ram`]: crate::core::space::FlatEntry::is_direct_ram
+    /// [`is_direct_ram`]: rsemu_core::space::FlatEntry::is_direct_ram
     pub fn fill(&mut self, kind: AccessKind, addr: u64, phys: u64, ctx: Context) {
         let index = self.index(addr);
         let tag = self.tag(addr, ctx);
@@ -811,13 +811,13 @@ impl Tlb {
     /// are silent:
     ///
     /// * the [`RamStore`]'s own dirty bitmap, which
-    ///   [`RamStore::write_at`](crate::core::space::RamStore::write_at) marks
+    ///   [`RamStore::write_at`](rsemu_core::space::RamStore::write_at) marks
     ///   and a host pointer does not — the only record a framebuffer refresh
     ///   or a live snapshot has, which is *why*
-    ///   [`RamStore::host_ptr`](crate::core::space::RamStore::host_ptr) is
+    ///   [`RamStore::host_ptr`](rsemu_core::space::RamStore::host_ptr) is
     ///   documented read-only;
     /// * the guest-physical address, which the caller owes its own
-    ///   [`StoreLog`](crate::jit::StoreLog) so the block cache can invalidate
+    ///   [`StoreLog`](crate::StoreLog) so the block cache can invalidate
     ///   translations of a page the guest has just rewritten.
     ///
     /// This does the first and returns the second.
@@ -851,7 +851,7 @@ impl Tlb {
 
     /// This set and this world, in the shape [`FastMem`] publishes.
     ///
-    /// [`FastMem`]: crate::jit::FastMem
+    /// [`FastMem`]: crate::FastMem
     #[inline]
     #[must_use]
     pub fn plan(&self, kind: AccessKind, ctx: Context) -> super::MemPlan {
@@ -1054,12 +1054,12 @@ const fn within_page(addr: u64, width: Width) -> bool {
 /// # Why a translating engine needs this at all
 ///
 /// [`Perms::EXEC`] is enforced in exactly one place — `FlatLeaf::read`, against
-/// a read whose [`MemAttrs::purpose`](crate::core::space::MemAttrs::purpose) is
-/// [`AccessPurpose::FETCH`](crate::core::space::AccessPurpose::FETCH) — and an
+/// a read whose [`MemAttrs::purpose`](rsemu_core::space::MemAttrs::purpose) is
+/// [`AccessPurpose::FETCH`](rsemu_core::space::AccessPurpose::FETCH) — and an
 /// interpreter reaches it because its fetch *is* that read. A lifter's is not:
 /// it reads ahead of the guest, up to a whole block of instructions the guest
 /// has not asked for, so it reads with
-/// [`MemAttrs::DEBUG`](crate::core::space::MemAttrs::DEBUG) to be sure of
+/// [`MemAttrs::DEBUG`](rsemu_core::space::MemAttrs::DEBUG) to be sure of
 /// having no side effects — and a debug read is a data read by design, so it
 /// never asks for `EXEC`. Without something like this, a mapping whose fetch
 /// the interpreter refuses would run as a translated block.

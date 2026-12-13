@@ -8,9 +8,9 @@
 //! | implementation | where | what a module is |
 //! | --- | --- | --- |
 //! | [`exec`](super::exec) | every build | bytes this crate decodes and steps |
-//! | [`crate::wasm`]'s `jit_*` imports | `wasm32-unknown-unknown` | a `WebAssembly.Module` the host engine compiled |
+//! | [`rsemu::wasm`](https://docs.rs/rsemu/latest/rsemu/wasm/index.html)'s `jit_*` imports | `wasm32-unknown-unknown` | a `WebAssembly.Module` the host engine compiled |
 //!
-//! The second is the one this backend exists for. `docs/techniques/wasm-jit.md`
+//! The second is the one this backend exists for. `rsemu/docs/techniques/wasm-jit.md`
 //! has the argument in full; the short form is that a wasm interpreter running
 //! wasm generated from IR is slower than interpreting the IR, so the reference
 //! executor is correctness evidence rather than a speed path, and the only
@@ -66,10 +66,10 @@ use super::exec::Env;
 /// The handle a host returns when it will not take a module.
 ///
 /// Zero rather than an `Option` because it also crosses the C ABI in
-/// [`crate::wasm`], where a nullable handle is a number and nothing else. A
+/// [`rsemu::wasm`](https://docs.rs/rsemu/latest/rsemu/wasm/index.html), where a nullable handle is a number and nothing else. A
 /// refusal is not an error: the block is executed by the reference executor
 /// instead, exactly as a block this backend refuses to *lower* is executed by
-/// [`Interp`](crate::ir::Interp).
+/// [`Interp`](rsemu_ir::Interp).
 pub const REFUSED: u32 = 0;
 
 /// A host that can instantiate a generated module and call into it.
@@ -121,8 +121,8 @@ pub trait Embedder: Sync + ::core::fmt::Debug {
 /// [`Engine::with_capacity`](super::rt::Engine::with_capacity), and cached in
 /// the engine — so this lock is taken a handful of times in a process's life
 /// and never on the path a block runs down.
-static INSTALLED: crate::core::sync::Global<Option<&'static dyn Embedder>> =
-    crate::core::sync::Global::new(None);
+static INSTALLED: rsemu_core::sync::Global<Option<&'static dyn Embedder>> =
+    rsemu_core::sync::Global::new(None);
 
 /// Install the host's embedder, for every [`Engine`](super::rt::Engine) built
 /// from now on.

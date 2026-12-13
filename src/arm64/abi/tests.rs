@@ -163,7 +163,7 @@ fn every_bus_error_survives_the_round_trip() {
 #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn the_two_backends_agree_about_where_every_context_field_lives() {
-    use crate::jit::x86::rt::off as x86;
+    use crate::x86::rt::off as x86;
     assert_eq!(off::TEMPS as i32, x86::TEMPS);
     assert_eq!(off::VT as i32, x86::VT);
     assert_eq!(off::TLB_BASE as i32, x86::TLB_BASE);
@@ -190,9 +190,9 @@ fn the_two_backends_agree_about_where_every_context_field_lives() {
     assert_eq!(off::OWED as i32, x86::OWED);
     assert_eq!(off::LINKED as i32, x86::LINKED);
     assert_eq!(off::LINKED_INSNS as i32, x86::LINKED_INSNS);
-    assert_eq!(LINK_UNASKED, crate::jit::x86::rt::LINK_UNASKED);
+    assert_eq!(LINK_UNASKED, crate::x86::rt::LINK_UNASKED);
     {
-        use crate::jit::x86::rt::vt as x86vt;
+        use crate::x86::rt::vt as x86vt;
         assert_eq!(vt::FLUSH as i32, x86vt::FLUSH);
         assert_eq!(vt::GET_SLOT as i32, x86vt::GET_SLOT);
         assert_eq!(vt::LOAD as i32, x86vt::LOAD);
@@ -203,7 +203,7 @@ fn the_two_backends_agree_about_where_every_context_field_lives() {
         assert_eq!(vt::LINK as i32, x86vt::LINK);
         assert_eq!(vt::HAND_OVER as i32, x86vt::HAND_OVER);
     }
-    assert_eq!(HELPER_ARGS, crate::jit::x86::rt::HELPER_ARGS);
+    assert_eq!(HELPER_ARGS, crate::x86::rt::HELPER_ARGS);
     assert_eq!(
         ::core::mem::offset_of!(Ctx, helper_args) as i32,
         x86::HELPER_ARGS
@@ -214,7 +214,7 @@ fn the_two_backends_agree_about_where_every_context_field_lives() {
     );
     assert_eq!(
         ::core::mem::offset_of!(Ctx, helper_error),
-        ::core::mem::offset_of!(crate::jit::x86::rt::Ctx, helper_error)
+        ::core::mem::offset_of!(crate::x86::rt::Ctx, helper_error)
     );
     assert_eq!(
         ::core::mem::offset_of!(Ctx, link_room) as i32,
@@ -226,15 +226,15 @@ fn the_two_backends_agree_about_where_every_context_field_lives() {
     );
     assert_eq!(
         ::core::mem::offset_of!(Ctx, resume),
-        ::core::mem::offset_of!(crate::jit::x86::rt::Ctx, resume)
+        ::core::mem::offset_of!(crate::x86::rt::Ctx, resume)
     );
     assert_eq!(
         ::core::mem::offset_of!(Ctx, fast_loaded),
-        ::core::mem::offset_of!(crate::jit::x86::rt::Ctx, fast_loaded)
+        ::core::mem::offset_of!(crate::x86::rt::Ctx, fast_loaded)
     );
     assert_eq!(
         ::core::mem::size_of::<Ctx>(),
-        ::core::mem::size_of::<crate::jit::x86::rt::Ctx>(),
+        ::core::mem::size_of::<crate::x86::rt::Ctx>(),
         "one context, two declarations"
     );
 }
@@ -257,10 +257,10 @@ impl IrHost for Standing {
         0
     }
     fn write_slot(&mut self, _: RegSlot, _: u128) {}
-    fn load(&mut self, _: &MemOp, _: u64) -> crate::core::space::MemResult<u64> {
+    fn load(&mut self, _: &MemOp, _: u64) -> rsemu_core::space::MemResult<u64> {
         Err(BusError::Unassigned)
     }
-    fn store(&mut self, _: &MemOp, _: u64, _: u64) -> crate::core::space::MemResult {
+    fn store(&mut self, _: &MemOp, _: u64, _: u64) -> rsemu_core::space::MemResult {
         Err(BusError::Unassigned)
     }
     fn charge(&mut self, ticks: u64) {
@@ -306,8 +306,8 @@ impl FastMem for Standing {}
 /// replay leaves them, and stop — or not — at the same boundary.
 #[test]
 fn a_range_taken_whole_leaves_what_walking_it_leaves() {
-    use crate::ir::{BlockBuilder, Const, Type};
     use alloc::vec::Vec;
+    use rsemu_ir::{BlockBuilder, Const, Type};
 
     const BASE: u64 = 0x2000_0000;
     // Three guest instructions with a slot read after the second, so the
@@ -336,7 +336,7 @@ fn a_range_taken_whole_leaves_what_walking_it_leaves() {
     });
     b.exit_tb();
     let block = b.finish();
-    let compiled = crate::jit::arm64::compile(&block).expect("compiles");
+    let compiled = crate::arm64::compile(&block).expect("compiles");
     let events = compiled.events();
     // The ranges, read back off the summaries that head them.
     let heads: Vec<usize> = (0..events.len())
@@ -447,7 +447,7 @@ fn a_range_taken_whole_leaves_what_walking_it_leaves() {
 #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn the_two_backends_agree_about_every_status_code() {
-    use crate::jit::x86::rt::status as x86;
+    use crate::x86::rt::status as x86;
     assert_eq!(status::EXIT, x86::EXIT);
     assert_eq!(status::GOTO, x86::GOTO);
     assert_eq!(status::LOOKUP, x86::LOOKUP);

@@ -1,7 +1,7 @@
 //! The contract a generated module is compiled against: its imports, its
 //! signature, its frame, and the status codes it returns.
 //!
-//! This is [`jit::arm64::abi`](crate::jit::arm64::abi) for a host that has no
+//! This is [`jit::arm64::abi`](crate::arm64::abi) for a host that has no
 //! registers and no pointers — and it carries **no `unsafe`**, which is the
 //! whole difference. A native backend's boundary is a `Ctx` pointer generated
 //! code dereferences; here the boundary is a *wasm import*, and an argument
@@ -33,14 +33,14 @@
 //! frame + 8 + 8*n      temporary n
 //! ```
 //!
-//! One `u64` per [`Temp`](crate::ir::Temp), and the *out word* doubles as the
+//! One `u64` per [`Temp`](rsemu_ir::Temp), and the *out word* doubles as the
 //! load result because the two are never live at once — a load happens inside
 //! a block and the out word is written by its terminator.
 //!
 //! Temporaries live in wasm **locals**, not here: an engine allocates its own
-//! registers, so [`ir::linear_scan`](crate::ir::linear_scan) is the one shared
+//! registers, so [`ir::linear_scan`](rsemu_ir::linear_scan) is the one shared
 //! piece of the native backends this one does not use. The frame carries only
-//! the temporaries an [`InsnStart`](crate::ir::InsnStart) names, written
+//! the temporaries an [`InsnStart`](rsemu_ir::InsnStart) names, written
 //! through at their definition, which is the same write-through both native
 //! backends use to make a fault precise — and here it is the *only* way the
 //! Rust side can see a temporary at all.
@@ -49,9 +49,9 @@
 ///
 /// [`status::EXIT`] through [`status::SPENT`] are the native backends' own
 /// numbers. [`status::ERROR`] is new, and it is here because a wasm function
-/// cannot return a `Result`: the two conditions [`Interp`](crate::ir::Interp)
+/// cannot return a `Result`: the two conditions [`Interp`](rsemu_ir::Interp)
 /// reports as `Err` — a malformed block, and a
-/// [`Retry`](crate::core::error::BusError::Retry) a committed instruction may
+/// [`Retry`](rsemu_core::error::BusError::Retry) a committed instruction may
 /// not take — have to cross as a number and be rebuilt on the other side.
 pub mod status {
     /// `exit_tb`: back to the dispatcher.
@@ -70,13 +70,13 @@ pub mod status {
 
 /// What an import is being asked to do, where one import serves several.
 pub mod note {
-    /// [`IrHost::charge`](crate::ir::IrHost::charge), with the tick count.
+    /// [`IrHost::charge`](rsemu_ir::IrHost::charge), with the tick count.
     pub const CHARGE: i32 = 0;
-    /// [`IrHost::insn_start`](crate::ir::IrHost::insn_start), by mark index,
+    /// [`IrHost::insn_start`](rsemu_ir::IrHost::insn_start), by mark index,
     /// at a boundary the tick allowance may end the block at.
     pub const BOUNDARY: i32 = 1;
     /// The same, at an **exit** boundary — one a terminator follows, which is
-    /// never asked at, because [`InsnStart::pc`](crate::ir::InsnStart::pc) is
+    /// never asked at, because [`InsnStart::pc`](rsemu_ir::InsnStart::pc) is
     /// then a static placeholder and the real successor is in the slot the
     /// map publishes. `ir::interp`'s `INSN_START` arm has the argument.
     pub const BOUNDARY_EXIT: i32 = 2;
@@ -96,7 +96,7 @@ pub mod answer {
 
 /// The imported functions, in the order they take function indices.
 pub mod func {
-    /// `(param i32 ctx, i32 slot) -> i64` — [`Opcode::GET_SLOT`](crate::ir::Opcode::GET_SLOT).
+    /// `(param i32 ctx, i32 slot) -> i64` — [`Opcode::GET_SLOT`](rsemu_ir::Opcode::GET_SLOT).
     pub const SLOT: u32 = 0;
     /// `(param i32 ctx, i32 memop, i64 addr, i32 at) -> i32` — a guest load,
     /// leaving its value in the frame's out word.

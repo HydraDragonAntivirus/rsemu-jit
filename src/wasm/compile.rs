@@ -23,8 +23,8 @@
 //!
 //! **No inlined TLB probe.** `ROADMAP.md` §9.1's first mechanism is the one
 //! thing this backend leaves on the table: a guest load is an import call
-//! straight to [`IrHost::load`](crate::ir::IrHost::load), not a mask, a
-//! compare, an add and a `mov` over [`FastSet`](crate::jit::FastSet). It could
+//! straight to [`IrHost::load`](rsemu_ir::IrHost::load), not a mask, a
+//! compare, an add and a `mov` over [`FastSet`](crate::FastSet). It could
 //! be — linear memory is byte-addressed and the TLB's answer is a byte offset
 //! — and `docs/techniques/wasm-jit.md` says why it is not yet: the probe's
 //! win is measured against *the cost of the call it avoids*, and on wasm that
@@ -34,7 +34,7 @@
 //! # One value representation
 //!
 //! Every temporary is an `i64` local holding the value **canonically masked to
-//! its type**, exactly as [`Interp`](crate::ir::Interp) holds it: an `i32`
+//! its type**, exactly as [`Interp`](rsemu_ir::Interp) holds it: an `i32`
 //! temporary never carries bits above bit 32, and an `i1` never carries bits
 //! above bit 1. An `i32` operation is therefore an `i64` operation followed by
 //! a mask, which costs one instruction and removes an entire class of
@@ -79,7 +79,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::ir::{Block, Cond, Inst, MemOp, Opcode, Sign, Temp, Type, bitfield_parts};
+use rsemu_ir::{Block, Cond, Inst, MemOp, Opcode, Sign, Temp, Type, bitfield_parts};
 
 use super::abi::{self, LOCAL_CTX, LOCAL_FRAME, LOCAL_TEMPS, func, name, status, temp_offset};
 use super::emit::{Func, FuncType, module, op, ty};
@@ -210,7 +210,7 @@ impl Compiled {
 
     /// Whether `temp` is written through to the frame at its definition.
     ///
-    /// True exactly for the temporaries some [`InsnStart`](crate::ir::InsnStart)
+    /// True exactly for the temporaries some [`InsnStart`](rsemu_ir::InsnStart)
     /// names, which are the ones the Rust side has to be able to read: to
     /// publish architectural state at a fault, at a spent allowance or at the
     /// end of a block, and to answer a [`Opcode::GET_SLOT`] of a slot the

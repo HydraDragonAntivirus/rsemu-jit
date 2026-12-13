@@ -1,4 +1,4 @@
-//! The aarch64 host backend: [`Block`](crate::ir::Block) in, machine code out.
+//! The aarch64 host backend: [`Block`](rsemu_ir::Block) in, machine code out.
 //!
 //! `ROADMAP.md` §9 names "`aarch64` + `riscv64` backends" as a deliverable
 //! after the x86-64 one, and this is the first half of it. Until it landed
@@ -12,13 +12,13 @@
 //! | file | what it is | needs the host | `unsafe` |
 //! | --- | --- | --- | --- |
 //! | `emit` | an A64 assembler over a `Vec<u8>` | no | no |
-//! | `compile` | one IR block lowered to that assembler, over the homes [`ir::linear_scan`](crate::ir::linear_scan) chose | no | no |
+//! | `compile` | one IR block lowered to that assembler, over the homes [`ir::linear_scan`](rsemu_ir::linear_scan) chose | no | no |
 //! | `abi` | the context, the thunk table and the deferred bookkeeping | no | **yes** |
 //! | `buf` | the W^X `mmap`/`mprotect` buffer, and A64's cache maintenance | **yes** | **yes** |
 //! | `rt` | entering the code | **yes** | **yes** |
 //!
 //! **Three of the five compile everywhere**, and that is a deliberate
-//! difference from [`jit::x86`](crate::jit::x86), whose whole module is gated
+//! difference from [`jit::x86`](crate::x86), whose whole module is gated
 //! to its host. Encoding an instruction and lowering a block are arithmetic on
 //! integers; only *executing* the result needs the machine. Splitting it that
 //! way means the encoding assertions, the refusal coverage and the register
@@ -36,7 +36,7 @@
 //! # What is different from the x86-64 backend, and what is not
 //!
 //! Not different, and this is the point of having an IR at all: the register
-//! allocator ([`ir::linear_scan`](crate::ir::linear_scan)), the deferred
+//! allocator ([`ir::linear_scan`](rsemu_ir::linear_scan)), the deferred
 //! bookkeeping and its region rule, the write-through that makes exceptions
 //! precise, the canonical masking contract, the refusal seam, the `Ctx`
 //! layout and the thunk table. A reader who knows one backend knows the shape
@@ -49,7 +49,7 @@
 //!   them is *not* enough. `buf` runs the `DC CVAU` / `DSB` / `IC IVAU` /
 //!   `DSB` / `ISB` sequence DDI 0487 requires, over the range that was
 //!   written, once per seal. x86-64 needs none of it.
-//! * **The barrier.** [`Opcode::FENCE`](crate::ir::Opcode::FENCE) is `DMB ISH`
+//! * **The barrier.** [`Opcode::FENCE`](rsemu_ir::Opcode::FENCE) is `DMB ISH`
 //!   here and `MFENCE` there. On x86-64 the fence was buying one reordering
 //!   back (store-then-load); here it is buying all of them, because A64 is
 //!   weakly ordered. `docs/techniques/memory-models.md` is where that argument

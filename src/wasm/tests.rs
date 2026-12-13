@@ -2,7 +2,7 @@
 //!
 //! CLAUDE.md makes a guest's interpreter the oracle for its frontend; one
 //! level down, [`Interp`] is the oracle for every host backend. This is that
-//! differential **at the IR**, and unlike [`jit::arm64`](crate::jit::arm64)'s
+//! differential **at the IR**, and unlike [`jit::arm64`](crate::arm64)'s
 //! it runs everywhere: blocks over the compiled opcode set, executed twice
 //! against two identical hosts, compared on every observable temporary, every
 //! guest slot, the tick count, guest memory, the boundary count and the
@@ -21,14 +21,14 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::error::BusError;
-use crate::core::space::MemResult;
-use crate::core::value::Width;
-use crate::ir::{
+use crate::CodeRef;
+use rsemu_core::error::BusError;
+use rsemu_core::space::MemResult;
+use rsemu_core::value::Width;
+use rsemu_ir::{
     Block, BlockBuilder, Cond, Const, InsnStart, Interp, IrHost, MemOp, Opcode, Outcome, RegSlot,
     Sign, Temp, Type, bitfield_aux, verify,
 };
-use crate::jit::CodeRef;
 
 use super::abi::{frame_bytes, temp_offset};
 use super::compile::{Refusal, compile, compiles};
@@ -145,7 +145,7 @@ struct Columns {
     stores: u64,
 }
 
-fn columns(out: &crate::core::error::Result<Outcome>, host: Host) -> Columns {
+fn columns(out: &rsemu_core::error::Result<Outcome>, host: Host) -> Columns {
     Columns {
         outcome: out.as_ref().ok().cloned(),
         error: out.as_ref().err().map(ToString::to_string),
@@ -859,7 +859,7 @@ fn a_block_that_falls_off_its_end_is_an_error_and_not_a_trap() {
 //
 // [`embed::Embedder`] is how a host engine — V8, in the browser — gets to
 // instantiate a generated module and be entered instead of [`exec`]. The host
-// call itself is `wasm32-unknown-unknown`-only and lives in [`crate::wasm`],
+// call itself is `wasm32-unknown-unknown`-only and lives in [`rsemu::wasm`](https://docs.rs/rsemu/latest/rsemu/wasm/index.html),
 // so what is checked here is the half that is not: that [`Engine`] routes to
 // the embedder when there is one, falls back when there is not, tells it about
 // every eviction and every drop, and produces a bit-identical run either way.
@@ -867,7 +867,7 @@ fn a_block_that_falls_off_its_end_is_an_error_and_not_a_trap() {
 // The double below is not a mock. It keeps a table of decoded modules and runs
 // the one a handle names, which is structurally what a browser does with a
 // table of `WebAssembly.Instance` — only the engine behind it differs. So a
-// test that passes against it is a test of the routing, and `web/check.mjs`
+// test that passes against it is a test of the routing, and `rsemu/web/check.mjs`
 // is what puts a real engine behind the same seam.
 
 use ::core::sync::atomic::{AtomicU64, Ordering};
@@ -877,7 +877,7 @@ use super::embed::{self, Embedder, REFUSED};
 #[derive(Debug)]
 struct Double {
     /// Decoded modules, by handle minus one. `None` once released.
-    modules: crate::core::sync::Global<Vec<Option<exec::Program>>>,
+    modules: rsemu_core::sync::Global<Vec<Option<exec::Program>>>,
     compiles: AtomicU64,
     enters: AtomicU64,
     releases: AtomicU64,
@@ -891,7 +891,7 @@ struct Double {
 impl Double {
     const fn new(refuse: bool, forget: bool) -> Double {
         Double {
-            modules: crate::core::sync::Global::new(Vec::new()),
+            modules: rsemu_core::sync::Global::new(Vec::new()),
             compiles: AtomicU64::new(0),
             enters: AtomicU64::new(0),
             releases: AtomicU64::new(0),

@@ -11,7 +11,7 @@
 //! which world it is in ([`Frontend::key`], [`Frontend::epoch`]), how to lift
 //! one block ([`Frontend::translate`]), what a block owes before it runs
 //! ([`Frontend::enter`]), and which slot the guest PC lands in at a block exit
-//! ([`Frontend::pc_slot`]) — and an [`IrHost`](crate::ir::IrHost) that also
+//! ([`Frontend::pc_slot`]) — and an [`IrHost`](rsemu_ir::IrHost) that also
 //! implements [`StoreLog`], so guest writes can be matched against cached
 //! translations.
 //!
@@ -45,7 +45,7 @@
 //! and that is the whole design. [`Chain`] is where those checks moved, in the
 //! order this loop makes them, and its documentation is the list. Two of them
 //! are the ones a naive link gets wrong: a chain that never returns to Rust
-//! cannot be preempted, so [`IrHost::spent`](crate::ir::IrHost::spent) and the
+//! cannot be preempted, so [`IrHost::spent`](rsemu_ir::IrHost::spent) and the
 //! [`ExitFlag`] are asked at every linked boundary too; and a block a guest
 //! store invalidated must not be jumped into, so stores are drained against
 //! the cache *before* the successor is chosen.
@@ -58,7 +58,7 @@
 //!
 //! # Why self-modifying code is reported rather than intercepted
 //!
-//! A guest store goes through [`IrHost::store`](crate::ir::IrHost::store),
+//! A guest store goes through [`IrHost::store`](rsemu_ir::IrHost::store),
 //! which the dispatcher never sees, and putting the block cache behind a lock
 //! so the store path could reach it would put a lock on the one path that
 //! cannot afford one. So a host **accumulates** the guest-physical pages it
@@ -95,7 +95,7 @@
 //! ordinary blocks caught in a tail.
 //!
 //! The second currency is therefore the host's.
-//! [`IrHost::spent`](crate::ir::IrHost::spent) is asked here at each block
+//! [`IrHost::spent`](rsemu_ir::IrHost::spent) is asked here at each block
 //! boundary and by the backends at each guest instruction boundary, and a
 //! `true` stops the run with [`Stop::Spent`] — at an instruction boundary,
 //! with the guest's state published, exactly where a core's own interpreter
@@ -119,7 +119,7 @@
 //!
 //! Two things a host must get right before it may say `true`, both of which
 //! were found by a guest that stopped booting rather than by a test:
-//! [`IrHost::spent`](crate::ir::IrHost::spent) states them.
+//! [`IrHost::spent`](rsemu_ir::IrHost::spent) states them.
 //!
 //! # Safe points
 //!
@@ -137,12 +137,12 @@
 
 use alloc::vec::Vec;
 
-use crate::core::error::Result;
-use crate::core::sched::ExitFlag;
-use crate::ir::{Block, Fault, Interp, IrHost, Opcode, Outcome, RegSlot};
-use crate::jit::cache::{BlockCache, BlockId, CacheStats};
-use crate::jit::fast::FastMem;
-use crate::jit::tlb::{Epoch, PAGE_MASK, PAGE_SIZE};
+use crate::cache::{BlockCache, BlockId, CacheStats};
+use crate::fast::FastMem;
+use crate::tlb::{Epoch, PAGE_MASK, PAGE_SIZE};
+use rsemu_core::error::Result;
+use rsemu_core::sched::ExitFlag;
+use rsemu_ir::{Block, Fault, Interp, IrHost, Opcode, Outcome, RegSlot};
 
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
@@ -162,7 +162,7 @@ use ::core::marker::PhantomData;
         target_arch = "aarch64"
     )
 ))]
-use crate::core::error::Error;
+use crate::cache::CodeRef;
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
     all(
@@ -171,7 +171,7 @@ use crate::core::error::Error;
         target_arch = "aarch64"
     )
 ))]
-use crate::jit::cache::CodeRef;
+use crate::host::{Engine, Linkage};
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
     all(
@@ -180,7 +180,7 @@ use crate::jit::cache::CodeRef;
         target_arch = "aarch64"
     )
 ))]
-use crate::jit::host::{Engine, Linkage};
+use rsemu_core::error::Error;
 
 /// One freshly lifted block, and what the cache needs to know about it.
 #[derive(Debug)]
@@ -202,7 +202,7 @@ pub struct Translation {
     /// A **static** count, and not the one [`Run::insns`] reports: a
     /// superblock covers every instruction on the path it inlined, and a run
     /// that leaves through a side exit retires fewer of them. What retired is
-    /// counted by [`Interp::boundaries`](crate::ir::Interp::boundaries).
+    /// counted by [`Interp::boundaries`](rsemu_ir::Interp::boundaries).
     pub insns: usize,
 }
 
@@ -269,7 +269,7 @@ pub trait Frontend<H: ?Sized> {
     }
 
     /// The rest of the cache key beside the guest PC — the value the frontend
-    /// puts in [`Block::key`](crate::ir::Block::key).
+    /// puts in [`Block::key`](rsemu_ir::Block::key).
     fn key(&mut self) -> u64;
 
     /// The slot a block leaves the guest PC in at its exit boundary.
@@ -358,7 +358,7 @@ impl StoreLog for DirtyPages {
 pub enum Stop {
     /// The block budget ran out. The guest is mid-flight and the PC is live.
     Budget,
-    /// The **tick** budget ran out: [`IrHost::spent`](crate::ir::IrHost::spent)
+    /// The **tick** budget ran out: [`IrHost::spent`](rsemu_ir::IrHost::spent)
     /// answered `true`, either at a block boundary or inside a block.
     ///
     /// A different currency from [`Stop::Budget`], and a different owner: the
@@ -425,7 +425,7 @@ pub struct DispatchStats {
     /// A subset of [`DispatchStats::chained`], and the one that says whether
     /// the patch reached generated code. A block is counted here only when
     /// everything a boundary owes was answered inside the chain — see
-    /// [`Chain`] — so the difference between the two is exactly the population
+    /// [`Chain`](https://docs.rs/rsemu-jit/latest/rsemu_jit/struct.Chain.html) — so the difference between the two is exactly the population
     /// a link could not serve: a successor not yet compiled, one compiled in
     /// an older code-buffer generation, or one needing a longer temporary
     /// frame than the chain is standing on.
@@ -445,7 +445,7 @@ pub struct DispatchStats {
     pub compiled: u64,
     /// Of [`DispatchStats::linked`], the blocks that went back to their own
     /// entry without a call at all — a backend's direct self-link
-    /// ([`FastMem::links`](crate::jit::FastMem::links)).
+    /// ([`FastMem::links`](crate::FastMem::links)).
     pub self_linked: u64,
 }
 
@@ -871,10 +871,10 @@ pub struct Dispatcher {
     /// are not the same kind of thing: a native backend exists only where its
     /// host does, and this one exists wherever the feature is on. They are
     /// still **alternatives** — see [`Dispatcher::with_wasm`], which clears
-    /// the other — because a [`CodeRef`](crate::jit::CodeRef) means something
+    /// the other — because a [`CodeRef`](crate::CodeRef) means something
     /// different to each and the block cache holds one per block.
     #[cfg(feature = "jit-wasm")]
-    wasm: Option<crate::jit::wasm::Engine>,
+    wasm: Option<crate::wasm::Engine>,
     exit: Option<ExitFlag>,
     stats: DispatchStats,
 }
@@ -910,7 +910,7 @@ impl Dispatcher {
 
     /// The same dispatcher, compiling blocks with `engine` where it can.
     ///
-    /// A block the engine refuses runs on [`Interp`](crate::ir::Interp), and
+    /// A block the engine refuses runs on [`Interp`](rsemu_ir::Interp), and
     /// the two are indistinguishable to the guest — same registers, same
     /// memory, same faults, same ticks, in the same order — which is the claim
     /// both differential harnesses check. So this is a speed knob and never a
@@ -951,20 +951,20 @@ impl Dispatcher {
     /// The same dispatcher, compiling blocks to WebAssembly with `engine`.
     ///
     /// An alternative to [`Dispatcher::with_backend`] and not an addition:
-    /// a block's [`CodeRef`](crate::jit::CodeRef) is stored once in the block
+    /// a block's [`CodeRef`](crate::CodeRef) is stored once in the block
     /// cache and means something different to each backend, so attaching this
     /// one **clears** a native one that was already there rather than leaving
     /// two readers of the same handle. A caller that wants a native backend
     /// should not have asked for this one.
     ///
-    /// A block the engine refuses runs on [`Interp`](crate::ir::Interp), and
+    /// A block the engine refuses runs on [`Interp`](rsemu_ir::Interp), and
     /// the two are indistinguishable to the guest — same registers, same
     /// memory, same faults, same ticks, in the same order — which is the claim
     /// `tests/riscv_virt_engines.rs` checks across all four engines.
     #[cfg(feature = "jit-wasm")]
     #[cfg_attr(docsrs, doc(cfg(feature = "jit-wasm")))]
     #[must_use]
-    pub fn with_wasm(mut self, engine: crate::jit::wasm::Engine) -> Dispatcher {
+    pub fn with_wasm(mut self, engine: crate::wasm::Engine) -> Dispatcher {
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
             all(
@@ -987,7 +987,7 @@ impl Dispatcher {
     #[cfg_attr(docsrs, doc(cfg(feature = "jit-wasm")))]
     #[inline]
     #[must_use]
-    pub fn wasm(&self) -> Option<&crate::jit::wasm::Engine> {
+    pub fn wasm(&self) -> Option<&crate::wasm::Engine> {
         self.wasm.as_ref()
     }
 
@@ -1028,7 +1028,7 @@ impl Dispatcher {
     /// Run at most `budget` blocks from `pc`.
     ///
     /// And at most as many ticks as the host says it has:
-    /// [`IrHost::spent`](crate::ir::IrHost::spent) ends the run with
+    /// [`IrHost::spent`](rsemu_ir::IrHost::spent) ends the run with
     /// [`Stop::Spent`], at a block boundary here or at a guest instruction
     /// boundary inside a block. A run always executes at least one block and a
     /// block always retires at least one guest instruction, whatever that
@@ -1038,7 +1038,7 @@ impl Dispatcher {
     /// # Errors
     ///
     /// Whatever [`Frontend::translate`] or
-    /// [`Interp::run`](crate::ir::Interp::run) said. Neither is recoverable
+    /// [`Interp::run`](rsemu_ir::Interp::run) said. Neither is recoverable
     /// here: a frontend that cannot lift says so with `insns == 0`, and a
     /// backend error is a malformed block.
     ///
@@ -1084,7 +1084,7 @@ impl Dispatcher {
                     }
                     // The tick budget, at a block boundary. Skipped for the
                     // first block of a run, and that is the same rule
-                    // [`Interp`](crate::ir::Interp) applies to the first
+                    // [`Interp`](rsemu_ir::Interp) applies to the first
                     // boundary of a block: a caller whose own interpreter
                     // always retires one guest instruction per call must not
                     // be handed a run that retired none, or the two stop
@@ -1199,7 +1199,7 @@ impl Dispatcher {
                     // `Frontend::enter` is never reached, so nothing is
                     // charged and nothing is translated. The two are
                     // equivalent *exactly while*
-                    // [`IrHost::spent`](crate::ir::IrHost::spent)'s
+                    // [`IrHost::spent`](rsemu_ir::IrHost::spent)'s
                     // monotonicity holds, which is the contract that method
                     // states and cannot check. This break is what makes the
                     // equivalence not matter.
@@ -1314,9 +1314,9 @@ impl Dispatcher {
                         // — and where it somehow did, the backend declines to
                         // enter the block rather than misread it.
                         engine.set_slots(if host.slot_plan().is_some() {
-                            crate::jit::host::Slots::InPlace
+                            crate::host::Slots::InPlace
                         } else {
-                            crate::jit::host::Slots::Called
+                            crate::host::Slots::Called
                         });
                         // And for how it lets an exit leave them: a host that
                         // promises a slot write is a store into its array is
@@ -1326,10 +1326,10 @@ impl Dispatcher {
                         // a block that is a whole loop goes round without
                         // one. Both backends take both.
                         engine.set_exits(match host.slot_store_plan() {
-                            Some(plan) => crate::jit::host::Exits::Stored {
+                            Some(plan) => crate::host::Exits::Stored {
                                 slots: u32::try_from(plan.len).unwrap_or(u32::MAX),
                             },
-                            None => crate::jit::host::Exits::Published,
+                            None => crate::host::Exits::Published,
                         });
                         engine.set_links(host.links());
                         engine.set_defer_loads(host.defers_loads());
@@ -1344,8 +1344,7 @@ impl Dispatcher {
                             // answer that is about the buffer rather than the
                             // block, so that one is asked again.
                             Err(refusal) => {
-                                refused =
-                                    !matches!(refusal, crate::jit::host::Refusal::CodeBufferFull);
+                                refused = !matches!(refusal, crate::host::Refusal::CodeBufferFull);
                                 None
                             }
                         }

@@ -1,7 +1,7 @@
 //! The backend's own differential: generated code against `ir::Interp`.
 //!
 //! CLAUDE.md makes a guest's interpreter the oracle for its frontend; one level
-//! down, [`Interp`](crate::ir::Interp) is the oracle for every host backend,
+//! down, [`Interp`](rsemu_ir::Interp) is the oracle for every host backend,
 //! and it says so in its own module docs. The two guest-level harnesses in
 //! `cpu::riscv::differential` and `cpu::x86::differential` cover the compiled
 //! path as those guests actually exercise it — which is the test that matters
@@ -26,14 +26,14 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::error::BusError;
-use crate::core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region, UnassignedPolicy};
-use crate::core::value::Width;
-use crate::ir::{
+use crate::{Context, FastMem, MemPlan, SlotPlan, SlotStorePlan, Tlb};
+use rsemu_core::error::BusError;
+use rsemu_core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region, UnassignedPolicy};
+use rsemu_core::value::Width;
+use rsemu_ir::{
     AccessKind, Block, BlockBuilder, Cond, Const, InsnStart, Interp, IrHost, MemOp, Opcode,
     Outcome, RegSlot, Sign, Stretch, Temp, Type, bitfield_aux, verify,
 };
-use crate::jit::{Context, FastMem, MemPlan, SlotPlan, SlotStorePlan, Tlb};
 
 use super::compile::{Exits, Regs, Slots};
 use super::rt::Engine;
@@ -253,9 +253,9 @@ const FAILING: u32 = 9;
 
 impl IrHost for Scratch {
     /// Pure: logs nothing, because a pure helper is not something a host may
-    /// observe (`crate::ir::HELPER_PURE`), and the two engines call it at
+    /// observe (`rsemu_ir::HELPER_PURE`), and the two engines call it at
     /// different points relative to the bookkeeping.
-    fn call_helper(&mut self, id: u32, args: &[u128]) -> crate::core::error::Result<(u128, u128)> {
+    fn call_helper(&mut self, id: u32, args: &[u128]) -> rsemu_core::error::Result<(u128, u128)> {
         match id {
             MIXER => {
                 let mut a = 0x6a09_e667_f3bc_c908u64;
@@ -272,7 +272,7 @@ impl IrHost for Scratch {
                     u128::from(sum ^ (args.len() as u64)),
                 ))
             }
-            _ => Err(crate::core::error::Error::Unimplemented("no such helper")),
+            _ => Err(rsemu_core::error::Error::Unimplemented("no such helper")),
         }
     }
 
@@ -1530,12 +1530,12 @@ fn a_flush_before(block: &Block) -> Vec<bool> {
 
 /// Assert the allocator's central invariant over one block.
 fn no_volatile_register_spans_a_call(block: &Block) {
-    let live = crate::ir::Liveness::compute(block);
+    let live = rsemu_ir::Liveness::compute(block);
     let compiled = super::compile::compile_with(block, Regs::Scan).expect("compiles");
     let calls: Vec<bool> = block.insts().iter().map(|i| a_call_site(i.op)).collect();
     let flushes = a_flush_before(block);
     for (temp, lo, hi) in live.intervals() {
-        let crate::ir::Home::Reg(r) = compiled.home(temp) else {
+        let rsemu_ir::Home::Reg(r) = compiled.home(temp) else {
             continue;
         };
         // Strictly between for a call *inside* an instruction: an operand is
@@ -1591,13 +1591,13 @@ fn a_value_read_at_the_instruction_a_flush_runs_ahead_of_needs_a_saved_register(
     // end its life there.
     let flushes = a_flush_before(&block);
     assert!(flushes[3], "the load is where the region is replayed");
-    let live = crate::ir::Liveness::compute(&block);
+    let live = rsemu_ir::Liveness::compute(&block);
     let life = live.life(addr).expect("addr is live");
     assert_eq!((life.def, life.last_use), (Some(2), Some(3)));
 
     no_volatile_register_spans_a_call(&block);
     let compiled = super::compile::compile_with(&block, Regs::Scan).expect("compiles");
-    if let crate::ir::Home::Reg(r) = compiled.home(addr) {
+    if let rsemu_ir::Home::Reg(r) = compiled.home(addr) {
         assert!(
             super::compile::SAVED.contains(&r),
             "the address took volatile r{r} across the flush"
@@ -2353,7 +2353,7 @@ fn a_boundary_that_stops_the_block_does_not_charge_its_own_fused_ticks() {
     let mut host = Scratch::within(true, 5);
     assert!(matches!(
         Interp::new().run(&block, &mut host),
-        Ok(crate::ir::Outcome::Spent { .. })
+        Ok(rsemu_ir::Outcome::Spent { .. })
     ));
     // and the ticks charged at that stop are the instructions that *ran*: two
     // boundaries' worth at three each, and nothing for the third.
@@ -2596,7 +2596,7 @@ fn a_block_with_more_live_values_than_registers_still_agrees() {
         let compiled = super::compile::compile_with(&block, Regs::Scan).expect("compiles");
         for t in 0..block.temp_count() {
             total += 1;
-            if compiled.home(Temp(t as u32)) == crate::ir::Home::Frame {
+            if compiled.home(Temp(t as u32)) == rsemu_ir::Home::Frame {
                 spilled += 1;
             }
         }
@@ -2993,7 +2993,7 @@ fn a_helper_that_is_not_pure_is_refused_and_a_failing_one_ends_the_run_in_its_er
     // A failing helper ends the run in its error on both engines. Only the
     // error is compared: the bookkeeping a run that failed had made is not
     // a state anybody resumes from, and the backend defers it past the call.
-    let failing = block(FAILING | crate::ir::HELPER_PURE);
+    let failing = block(FAILING | rsemu_ir::HELPER_PURE);
     let want = Interp::new()
         .run(&failing, &mut Scratch::new(false))
         .expect_err("the interpreter fails");
@@ -3004,7 +3004,7 @@ fn a_helper_that_is_not_pure_is_refused_and_a_failing_one_ends_the_run_in_its_er
         .expect("the code was compiled in this generation")
         .expect_err("the compiled block fails");
     assert_eq!(alloc::format!("{want}"), alloc::format!("{got}"));
-    let mixing = block(MIXER | crate::ir::HELPER_PURE);
+    let mixing = block(MIXER | rsemu_ir::HELPER_PURE);
     assert!(agree(&mixing, true));
 }
 
@@ -3078,7 +3078,7 @@ fn a_thousand_random_blocks_leave_at_the_same_boundary_under_an_allowance() {
         let mut host = Scratch::within(true, allowance);
         if matches!(
             Interp::new().run(&block, &mut host),
-            Ok(crate::ir::Outcome::Spent { .. })
+            Ok(rsemu_ir::Outcome::Spent { .. })
         ) {
             left_early += 1;
         }
@@ -3240,7 +3240,7 @@ fn a_retry_after_a_commit_is_rejected_rather_than_delivered() {
     let got = engine.run(&block, code, &mut host).expect("live");
     assert!(host.committed);
     assert!(
-        matches!(got, Err(crate::core::error::Error::Bus(BusError::Retry))),
+        matches!(got, Err(rsemu_core::error::Error::Bus(BusError::Retry))),
         "{got:?}"
     );
 
@@ -3250,7 +3250,7 @@ fn a_retry_after_a_commit_is_rejected_rather_than_delivered() {
     let want = interp.run(&block, &mut oracle);
     assert!(matches!(
         want,
-        Err(crate::core::error::Error::Bus(BusError::Retry))
+        Err(rsemu_core::error::Error::Bus(BusError::Retry))
     ));
 }
 
@@ -3664,7 +3664,7 @@ fn a_constant_no_boundary_names_has_no_home_and_one_that_is_named_does() {
         Some(k),
         "the constant is not where this test thinks it is\n{block}"
     );
-    assert_eq!(compiled.home(k), crate::ir::Home::Frame);
+    assert_eq!(compiled.home(k), rsemu_ir::Home::Frame);
     assert!(
         !compiled.frame_backed(k),
         "a constant every reader produces for itself was stored anyway"

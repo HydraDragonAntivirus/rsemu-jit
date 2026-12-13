@@ -69,7 +69,7 @@ use alloc::vec::Vec;
 ///
 /// A block compiles to about a kilobyte — 949 bytes, averaged over 59 269
 /// compiles of a `riscv-virt` Linux boot — so this holds a thousand of them,
-/// which is well under [`BlockCache`](crate::jit::BlockCache)'s default
+/// which is well under [`BlockCache`](crate::BlockCache)'s default
 /// capacity. When it fills, [`CodeBuf::reset`] throws the lot away and bumps a
 /// generation, so running out costs re-compilation rather than an allocation
 /// failure. A guest with a real working set should ask for more:
@@ -221,7 +221,7 @@ impl CodeBuf {
 
     /// The address the mapping starts at.
     ///
-    /// The one thing that turns a [`CodeRef`](crate::jit::CodeRef)'s chain
+    /// The one thing that turns a [`CodeRef`](crate::CodeRef)'s chain
     /// offset into an address a link can jump to. Exposed rather than kept
     /// behind [`CodeBuf::entry`] because the resolver — `jit::dispatch`'s
     /// chain thunk — runs while the engine that owns this buffer is executing

@@ -12,10 +12,10 @@
 //! > 3. **Self-modifying code** — page dirty bitmap […]
 //!
 //! Those three are this module, and all three are reachable with
-//! [`ir::Interp`](crate::ir::Interp) as the executor. **The fourth is now
+//! [`ir::Interp`](rsemu_ir::Interp) as the executor. **The fourth is now
 //! here too**: [`x86`] and [`arm64`] are host code generators, and whichever
 //! of them a build has slots in under [`Dispatcher`] — as `jit::host` — as a
-//! different way to execute a [`Block`](crate::ir::Block), which is exactly
+//! different way to execute a [`Block`](rsemu_ir::Block), which is exactly
 //! the shape this module was left in for it. A block one of them refuses runs
 //! on the interpreter, so the two engines are alternatives rather than a
 //! switch, and the interpreter stays the oracle either way.
@@ -70,11 +70,11 @@
 //! implemented for a second host, not an eighth one.
 //!
 //! Guest RAM is still reached by byte offset through
-//! [`RamStore`](crate::core::space::RamStore) — never as a `&mut [u8]` — so
+//! [`RamStore`](rsemu_core::space::RamStore) — never as a `&mut [u8]` — so
 //! the TLB's "host addend" is an addend into a store, which is what keeps it
 //! working when guest RAM is a `SharedArrayBuffer` (`ROADMAP.md` §11.2). The
 //! *host address* an entry also carries is for generated code alone: computed
-//! from [`RamStore::host_ptr`](crate::core::space::RamStore::host_ptr), and
+//! from [`RamStore::host_ptr`](rsemu_core::space::RamStore::host_ptr), and
 //! zero on every page a backend may not touch that way. Generated code reads
 //! through it, and — from the **store** set only — writes through it, which
 //! that method's documentation permits to no one who does not then call
@@ -89,12 +89,12 @@
 //!
 //! | Counter | Bumped by | Invalidates |
 //! | --- | --- | --- |
-//! | [`Epoch::translation`] | `SFENCE.VMA`, a `satp` write, an `mstatus` change that alters translation — `Csrs::translation_gen`, the counter `cpu::riscv::lift`'s `Origin::Paged` already folds into [`Block::key`](crate::ir::Block::key) | every [`Tlb`] entry; cached blocks are **keyed** on it, so a stale block is unreachable rather than wrong |
-//! | [`Epoch::topology`] | [`AddressSpace::generation`](crate::core::space::AddressSpace::generation) — a map, unmap, remap, reprotect or replace | every [`Tlb`] entry **and** every cached block |
+//! | [`Epoch::translation`] | `SFENCE.VMA`, a `satp` write, an `mstatus` change that alters translation — `Csrs::translation_gen`, the counter `cpu::riscv::lift`'s `Origin::Paged` already folds into [`Block::key`](rsemu_ir::Block::key) | every [`Tlb`] entry; cached blocks are **keyed** on it, so a stale block is unreachable rather than wrong |
+//! | [`Epoch::topology`] | [`AddressSpace::generation`](rsemu_core::space::AddressSpace::generation) — a map, unmap, remap, reprotect or replace | every [`Tlb`] entry **and** every cached block |
 //!
 //! The second row is the one that is easy to get wrong, and it is a real hole
 //! the frontend's key does not cover: `Origin::Bare` contributes *nothing* to
-//! [`Block::key`](crate::ir::Block::key), so a machine-mode block lifted
+//! [`Block::key`](rsemu_ir::Block::key), so a machine-mode block lifted
 //! through a mapping that is later unmapped, remapped or shadowed keys
 //! identically to one lifted after. The block cache therefore flushes on a
 //! topology bump ([`BlockCache::sync`]) rather than trusting the key, and
@@ -114,7 +114,7 @@
 //!
 //! A cache hit and a cache miss are indistinguishable to the guest, including
 //! in cycle accounting (`ROADMAP.md` §0). Nothing here calls
-//! [`IrHost::charge`](crate::ir::IrHost::charge): the TLB caches the *host*
+//! [`IrHost::charge`](rsemu_ir::IrHost::charge): the TLB caches the *host*
 //! resolution of an address the guest's own MMU has already translated and
 //! charged for, and the block cache caches the result of lifting, which the
 //! guest cannot observe at all. The guest-visible TLB — the one whose misses
@@ -130,12 +130,18 @@
 //! The TLB's fast path does **not** take the address space's read guard, which
 //! is most of what it buys. That is sound exactly as far as the safe-point
 //! protocol reaches: a retopology from another thread must stop the world
-//! ([`SafePoint::request`](crate::core::sched::SafePoint::request)) so that
+//! ([`SafePoint::request`](rsemu_core::sched::SafePoint::request)) so that
 //! every CPU has left its block before the mapping moves, and every CPU calls
 //! [`Tlb::sync`] and [`BlockCache::sync`] at its next block boundary. A
-//! [`Dispatcher`] carrying an [`ExitFlag`](crate::core::sched::ExitFlag)
+//! [`Dispatcher`] carrying an [`ExitFlag`](rsemu_core::sched::ExitFlag)
 //! unwinds at that same boundary, which is the other half. Never a signal —
 //! wasm has none.
+//!
+//! [`x86`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/x86/index.html
+//! [`arm64`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/arm64/index.html
+//! [`Chain`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/struct.Chain.html
+//! [`x86::buf`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/x86/buf/index.html
+//! [`x86::rt`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/x86/rt/index.html
 
 #![cfg(feature = "jit")]
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -145,25 +151,6 @@ extern crate alloc;
 
 /// Package version of this crate, for recording the build alongside a snapshot.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
-// moved out of the rsemu monolith and still names `crate::core::…`,
-// `crate::dev::…` and so on; these resolve those paths to the crates that
-// hold them now. Transitional: the paths can be rewritten to the direct form
-// at leisure.
-#[allow(unused_imports)]
-use crate as jit;
-#[allow(unused_imports)]
-use rsemu_core as core;
-#[allow(unused_imports)]
-use rsemu_core::machine;
-#[allow(unused_imports)]
-use rsemu_ir as ir;
-#[allow(unused_imports)]
-pub(crate) mod dev {
-    pub(crate) use rsemu_core::dev::*;
-    pub(crate) use rsemu_core::dt::fdt;
-}
 
 mod cache;
 mod dispatch;
@@ -189,7 +176,7 @@ pub mod arm64;
 
 /// The WebAssembly backend.
 ///
-/// Gated on the **feature alone**, like [`arm64`] and for a stronger version
+/// Gated on the **feature alone**, like [`arm64`](https://docs.rs/rsemu-jit/latest/rsemu_jit/arm64/index.html) and for a stronger version
 /// of the same reason: not one of its five files needs a particular host.
 /// Encoding a module and lowering a block are arithmetic, and *executing* the
 /// result is [`wasm::exec`], a wasm interpreter in safe Rust — so unlike the
@@ -202,7 +189,7 @@ pub mod wasm;
 
 /// Whichever host code generator this build actually has, under one name.
 ///
-/// There are two backends now — [`x86`] and [`arm64`] — and at most one of
+/// There are two backends now — [`x86`](https://docs.rs/rsemu-jit/latest/rsemu_jit/x86/index.html) and [`arm64`](https://docs.rs/rsemu-jit/latest/rsemu_jit/arm64/index.html) — and at most one of
 /// them can be present, because each is gated on a `target_arch` no other
 /// target satisfies. So a caller that wants *a* backend rather than a
 /// particular one writes `jit::host::Engine`, and gets the x86-64 one on an

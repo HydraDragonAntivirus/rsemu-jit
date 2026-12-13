@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::{BlockBuilder, Const, Type};
+use rsemu_ir::{BlockBuilder, Const, Type};
 
 /// A distinguishable one-instruction block.
 fn block(pc: u64) -> Block {

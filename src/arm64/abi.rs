@@ -46,14 +46,14 @@
 
 use ::core::ffi::c_void;
 
-use crate::core::error::{BusError, Error};
-use crate::ir::{Block, InsnStart, IrHost, MemOp, RegSlot, Stretch};
-use crate::jit::FastMem;
+use crate::FastMem;
+use rsemu_core::error::{BusError, Error};
+use rsemu_ir::{Block, InsnStart, IrHost, MemOp, RegSlot, Stretch};
 
 /// Why a compiled block stopped, as generated code reports it in `x0`.
 ///
 /// A plain integer rather than an enum, because the producer is machine code.
-/// The values are [`jit::x86::rt::status`](crate::jit) — deliberately the same
+/// The values are [`jit::x86::rt::status`](crate) — deliberately the same
 /// numbers, because a dispatcher that grew a second mapping would be a second
 /// thing to get wrong.
 pub mod status {
@@ -69,7 +69,7 @@ pub mod status {
     /// The host's tick allowance was spent at a boundary, and the block left
     /// there. The context's `boundary_pc` is where the guest is standing.
     pub const SPENT: u64 = 4;
-    /// A pure helper's [`IrHost::call_helper`](crate::ir::IrHost::call_helper)
+    /// A pure helper's [`IrHost::call_helper`](rsemu_ir::IrHost::call_helper)
     /// failed. The run ends in that error, as `ir::Interp`'s does.
     pub const HELPER: u64 = 5;
 }
@@ -106,8 +106,8 @@ pub const fn error_of(code: u64) -> BusError {
     }
 }
 
-/// One deferred bookkeeping event: what an [`Opcode::CHARGE`](crate::ir::Opcode::CHARGE) or an
-/// [`Opcode::INSN_START`](crate::ir::Opcode::INSN_START) does when its region is replayed.
+/// One deferred bookkeeping event: what an [`Opcode::CHARGE`](rsemu_ir::Opcode::CHARGE) or an
+/// [`Opcode::INSN_START`](rsemu_ir::Opcode::INSN_START) does when its region is replayed.
 ///
 /// A compiled block carries these in a dense array rather than having
 /// `flush_thunk` read the IR again; `jit::x86::rt::Event` says what that was
@@ -116,7 +116,7 @@ pub const fn error_of(code: u64) -> BusError {
 /// runs a hundred thousand times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
-    /// [`IrHost::charge`], with the tick count [`Opcode::CHARGE`](crate::ir::Opcode::CHARGE) carried.
+    /// [`IrHost::charge`], with the tick count [`Opcode::CHARGE`](rsemu_ir::Opcode::CHARGE) carried.
     ///
     /// Only a charge `plan` could not fuse into the boundary ahead of it; see
     /// [`Event::Boundary::ticks`], and `jit::x86::rt::Event` for why.
@@ -131,7 +131,7 @@ pub enum Event {
         /// [`InsnStart::pc`] is then a static placeholder and the real
         /// successor is in the slot the map publishes.
         exit: bool,
-        /// The [`Opcode::CHARGE`](crate::ir::Opcode::CHARGE) fused into this
+        /// The [`Opcode::CHARGE`](rsemu_ir::Opcode::CHARGE) fused into this
         /// boundary, or zero for none — `jit::x86::rt::Event` has the argument
         /// and the rule, and `plan` here is the same fusion.
         ticks: u64,
@@ -171,7 +171,7 @@ const _: () = assert!(::core::mem::size_of::<Event>() == 16);
 #[derive(Debug)]
 pub struct Ctx {
     /// The temporary frame: **at least** one `u64` per
-    /// [`Temp`](crate::ir::Temp) the block declares.
+    /// [`Temp`](rsemu_ir::Temp) the block declares.
     pub temps: *mut u64,
     /// The thunk table.
     pub vt: *const Vtable,
@@ -187,7 +187,7 @@ pub struct Ctx {
     pub tag_bits: u64,
     /// Where a `goto_tb` or `lookup_and_goto` is going.
     pub out_pc: u64,
-    /// Ticks charged by [`Opcode::CHARGE`](crate::ir::Opcode::CHARGE), as `Interp::ticks` counts them.
+    /// Ticks charged by [`Opcode::CHARGE`](rsemu_ir::Opcode::CHARGE), as `Interp::ticks` counts them.
     pub ticks: u64,
     /// [`Ctx::ticks`] as of the current boundary.
     pub retired: u64,
@@ -507,7 +507,7 @@ fn shadowed(c: &Ctx, block: &Block, slot: RegSlot) -> bool {
 /// Replay instructions `lo .. hi` of the block: its charges and its
 /// boundaries, to the context and to the host.
 ///
-/// `ir::Interp`'s [`Opcode::CHARGE`](crate::ir::Opcode::CHARGE) and [`Opcode::INSN_START`](crate::ir::Opcode::INSN_START) arms
+/// `ir::Interp`'s [`Opcode::CHARGE`](rsemu_ir::Opcode::CHARGE) and [`Opcode::INSN_START`](rsemu_ir::Opcode::INSN_START) arms
 /// **moved**, not batched: the same calls, with the same arguments, in the
 /// same order. Generated code contributes only the range, which it knows
 /// statically — see [`compile`](super::compile)'s "Deferred bookkeeping" for
@@ -778,7 +778,7 @@ unsafe extern "C" fn fast_store_thunk<H: IrHost + FastMem>(
 /// A pure helper: [`IrHost::call_helper`], and nothing else.
 ///
 /// No publish and no commit, which is what `ir::Interp` does for a helper
-/// whose `aux` carries [`HELPER_PURE`](crate::ir::HELPER_PURE) — and no flush
+/// whose `aux` carries [`HELPER_PURE`](rsemu_ir::HELPER_PURE) — and no flush
 /// ahead of it either, because a pure helper is not a point at which the host
 /// can observe anything (`compile`'s `plan`). Only pure helpers are compiled,
 /// so this is the only helper thunk there is. `jit::x86::rt`'s twin.

@@ -9,7 +9,7 @@
 //! # The key
 //!
 //! §9 says `(guest PC, relevant CPU flags)`, and
-//! [`Block::key`](crate::ir::Block::key) is where a frontend already says what
+//! [`Block::key`](rsemu_ir::Block::key) is where a frontend already says what
 //! "relevant" means for it. The RISC-V lifter puts four things there — the `C`
 //! extension, the misalignment policy, the width, and the `Origin` naming the
 //! translation generation the bytes were read under — and that question was
@@ -76,8 +76,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::ir::Block;
-use crate::jit::tlb::{Epoch, PAGE_MASK, PAGE_SIZE};
+use crate::tlb::{Epoch, PAGE_MASK, PAGE_SIZE};
+use rsemu_ir::Block;
 
 /// A block's identity within one cache.
 ///
@@ -328,7 +328,7 @@ impl BlockCache {
     /// changed.
     ///
     /// The translation half is deliberately not acted on: it is already in
-    /// [`Block::key`](crate::ir::Block::key) through the frontend's `Origin`,
+    /// [`Block::key`](rsemu_ir::Block::key) through the frontend's `Origin`,
     /// so a block lifted under a replaced mapping is unreachable rather than
     /// wrong, and flushing on every `SFENCE.VMA` would throw away every
     /// bare-mode block a supervisor guest has too. What it *does* leave behind
@@ -599,7 +599,7 @@ impl BlockCache {
     /// block from the previous world.
     ///
     /// `#[inline]` because this is now on the hot path *twice*: once in
-    /// [`Dispatcher::run`](crate::jit::Dispatcher::run)'s loop, where it was
+    /// [`Dispatcher::run`](crate::Dispatcher::run)'s loop, where it was
     /// always inlined into the caller, and once inside the chain thunk, which
     /// generated code enters through a function pointer and which the inliner
     /// therefore treats as cold. Measured at 42 host instructions per call as

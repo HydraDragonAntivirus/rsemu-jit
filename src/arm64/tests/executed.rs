@@ -8,7 +8,7 @@
 //! checked where the code runs.
 //!
 //! CLAUDE.md makes a guest's interpreter the oracle for its frontend; one level
-//! down, [`Interp`](crate::ir::Interp) is the oracle for every host backend.
+//! down, [`Interp`](rsemu_ir::Interp) is the oracle for every host backend.
 //! This is the differential *at the IR*: random blocks over the compiled
 //! opcode set, run twice against two identical hosts, compared on every
 //! temporary, every guest slot, the tick count, guest memory, the boundary
@@ -25,13 +25,13 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region, UnassignedPolicy};
-use crate::core::value::Width;
-use crate::ir::{
+use crate::{Context, FastMem, MemPlan, SlotPlan, SlotStorePlan, Tlb};
+use rsemu_core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region, UnassignedPolicy};
+use rsemu_core::value::Width;
+use rsemu_ir::{
     AccessKind, Block, BlockBuilder, Cond, Const, InsnStart, Interp, IrHost, MemOp, Opcode,
     RegSlot, Sign, Stretch, Temp, Type, bitfield_aux, verify,
 };
-use crate::jit::{Context, FastMem, MemPlan, SlotPlan, SlotStorePlan, Tlb};
 
 use super::super::compile::{Exits, Regs, Slots};
 use super::super::rt::Engine;
@@ -197,9 +197,9 @@ impl Scratch {
 
 impl IrHost for Scratch {
     /// Pure: logs nothing, because a pure helper is not something a host may
-    /// observe (`crate::ir::HELPER_PURE`), and the two engines call it at
+    /// observe (`rsemu_ir::HELPER_PURE`), and the two engines call it at
     /// different points relative to the bookkeeping.
-    fn call_helper(&mut self, id: u32, args: &[u128]) -> crate::core::error::Result<(u128, u128)> {
+    fn call_helper(&mut self, id: u32, args: &[u128]) -> rsemu_core::error::Result<(u128, u128)> {
         match id {
             MIXER => {
                 let mut a = 0x6a09_e667_f3bc_c908u64;
@@ -216,7 +216,7 @@ impl IrHost for Scratch {
                     u128::from(sum ^ (args.len() as u64)),
                 ))
             }
-            _ => Err(crate::core::error::Error::Unimplemented("no such helper")),
+            _ => Err(rsemu_core::error::Error::Unimplemented("no such helper")),
         }
     }
 
@@ -1471,7 +1471,7 @@ fn a_helper_that_is_not_pure_is_refused_and_a_failing_one_ends_the_run_in_its_er
         super::super::compile::compile(&block(MIXER)),
         Err(super::super::Refusal::Shape(_))
     ));
-    let failing = block(FAILING | crate::ir::HELPER_PURE);
+    let failing = block(FAILING | rsemu_ir::HELPER_PURE);
     let want = Interp::new()
         .run(&failing, &mut Scratch::new(false))
         .expect_err("the interpreter fails");
@@ -1482,7 +1482,7 @@ fn a_helper_that_is_not_pure_is_refused_and_a_failing_one_ends_the_run_in_its_er
         .expect("the code was compiled in this generation")
         .expect_err("the compiled block fails");
     assert_eq!(alloc::format!("{want}"), alloc::format!("{got}"));
-    let mixing = block(MIXER | crate::ir::HELPER_PURE);
+    let mixing = block(MIXER | rsemu_ir::HELPER_PURE);
     assert!(agree(&mixing, true));
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::jit::wasm::emit::{Func, FuncType, module, ty};
+use crate::wasm::emit::{Func, FuncType, module, ty};
 use alloc::vec;
 
 struct NoImports;

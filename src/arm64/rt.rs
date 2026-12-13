@@ -22,17 +22,17 @@
 //! delivered. The first two are deferred rather than batched, which is
 //! [`abi`](super::abi)'s `flush_thunk`.
 //!
-//! [`Opcode::CHARGE`]: crate::ir::Opcode::CHARGE
+//! [`Opcode::CHARGE`]: rsemu_ir::Opcode::CHARGE
 
 #![allow(unsafe_code)]
 
 use ::core::ffi::c_void;
 use alloc::vec::Vec;
 
-use crate::core::error::{BusError, Error, Result};
-use crate::ir::{Block, Fault, IrHost, Outcome};
-use crate::jit::dispatch::{Chain, Frontend, Step, StoreLog};
-use crate::jit::{BlockId, CodeRef, FastMem};
+use crate::dispatch::{Chain, Frontend, Step, StoreLog};
+use crate::{BlockId, CodeRef, FastMem};
+use rsemu_core::error::{BusError, Error, Result};
+use rsemu_ir::{Block, Fault, IrHost, Outcome};
 
 use super::abi::{
     ChainFn, Ctx, Event, HELPER_ARGS, LINK_UNASKED, LinkFn, Vtable, error_of, publish, status,
@@ -210,7 +210,7 @@ where
 
 /// The aarch64 backend: a code buffer, the blocks in it, and a way in.
 ///
-/// Mirrors [`Interp`](crate::ir::Interp)'s surface where the two overlap —
+/// Mirrors [`Interp`](rsemu_ir::Interp)'s surface where the two overlap —
 /// [`Engine::ticks`], [`Engine::boundaries`], [`Engine::mark`] — because a
 /// dispatcher reads exactly those off whichever engine ran the block, and a
 /// backend that reported them differently would make a run's retired
@@ -380,7 +380,7 @@ impl Engine {
     /// materializes and the backend writes those through to the frame.
     #[inline]
     #[must_use]
-    pub fn temp_value(&self, temp: crate::ir::Temp) -> Option<u64> {
+    pub fn temp_value(&self, temp: rsemu_ir::Temp) -> Option<u64> {
         let last = self.last?;
         if !self.is_live(last) {
             return None;
@@ -482,7 +482,7 @@ impl Engine {
     ///
     /// [`Error::Bus`] carrying [`BusError::Retry`] when the host asks to retry
     /// an access that can no longer be retried, exactly as
-    /// [`Interp::run`](crate::ir::Interp::run) does.
+    /// [`Interp::run`](rsemu_ir::Interp::run) does.
     pub fn run<H: IrHost + FastMem>(
         &mut self,
         block: &Block,

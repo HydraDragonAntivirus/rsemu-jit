@@ -6,7 +6,7 @@
 //!
 //! # The machine this compiles to
 //!
-//! **Temporaries live where [`linear_scan`](crate::ir::linear_scan) puts them**, which is
+//! **Temporaries live where [`linear_scan`](rsemu_ir::linear_scan) puts them**, which is
 //! `ROADMAP.md` §9's pipeline finished: *"register allocation (linear scan) →
 //! host backend"*. A temporary with a host register is read and written there
 //! and never touches memory; one the allocator could not place keeps its slot
@@ -23,7 +23,7 @@
 //! can materialize architectural state from wherever the allocator left it.
 //!
 //! **This backend does not need one, and the reason is a measurement rather
-//! than a preference.** A temporary an [`InsnStart`](crate::ir::InsnStart)
+//! than a preference.** A temporary an [`InsnStart`](rsemu_ir::InsnStart)
 //! names is *written through*: it goes to its host register and to its frame
 //! slot, once, at its definition, and stays right for the rest of the block
 //! because the IR is SSA. The exception path then reads the frame exactly as
@@ -70,7 +70,7 @@
 //!
 //! **A slot read is the one of those that can stop being one.** Against a
 //! host that keeps its guest state in an array and says so
-//! ([`FastMem::slot_plan`](crate::jit::FastMem::slot_plan)), a block is
+//! ([`FastMem::slot_plan`](crate::FastMem::slot_plan)), a block is
 //! compiled under [`Slots::InPlace`] and a read that cannot publish is two
 //! `mov`s out of that array: no call, so nothing for the host to observe, so
 //! no flush ahead of it and no region ended at it. `reads_in_place` is the
@@ -107,7 +107,7 @@
 //! A block that leaves through [`Opcode::GOTO_TB`] to its own entry — a loop
 //! that is one block — can go round again without leaving generated code:
 //! [`compile_linked`], for a host that answers
-//! [`FastMem::links`](crate::jit::FastMem::links). Every round otherwise
+//! [`FastMem::links`](crate::FastMem::links). Every round otherwise
 //! costs the exit's flush (the host is handed the round's run) and the chain
 //! thunk (the dispatcher's step at the boundary), and when the block reaches
 //! nothing else in the host, every one of those calls only says *yes, go
@@ -125,7 +125,7 @@
 //!   [`off::LINK_ROOM`] is compared with what one round charges. It starts
 //!   each chained entry unasked, and the first round asks
 //!   ([`Vtable::link`](super::rt::Vtable::link)): the chain's block budget,
-//!   and [`FastMem::link_room`](crate::jit::FastMem::link_room), the host's
+//!   and [`FastMem::link_room`](crate::FastMem::link_room), the host's
 //!   headroom with nothing pending at an entry. More room than the round
 //!   charges means the round's run would have been taken whole and the
 //!   allowance is not spent at the boundary it goes back through — the two
@@ -159,14 +159,14 @@
 //!   is handed over as both; its room test is against what the two charge.
 //!
 //! The exit flag is the one question a round cannot answer without a call,
-//! so a chain with one has no links ([`Chain::link_budget`](crate::jit::dispatch::Chain::link_budget)).
+//! so a chain with one has no links ([`Chain::link_budget`](crate::dispatch::Chain::link_budget)).
 //!
 //! ### Loads that do not leave
 //!
 //! An access is a region boundary because its slow path calls the host, and
 //! so a load the inlined probe serves used to pay a flush ahead of it and a
 //! call after it ([`vt::FAST_TICK`]) for one tick. For a host that answers
-//! [`FastMem::defers_loads`](crate::jit::FastMem::defers_loads) — one for
+//! [`FastMem::defers_loads`](crate::FastMem::defers_loads) — one for
 //! which a hit's tick, its position published and its stop asked are nothing
 //! but that tick, which the host keeps true near its own deadlines — such a
 //! load is no boundary ([`compile_deferring`]): its tick is a
@@ -185,13 +185,13 @@
 //! part-way needs to know which of its words generated code served, which a
 //! hit records in [`Ctx::fast_loaded`](super::rt::Ctx::fast_loaded) by its
 //! place in the instruction, and the run hands to the host
-//! ([`FastMem::fast_loads`](crate::jit::FastMem::fast_loads)).
+//! ([`FastMem::fast_loads`](crate::FastMem::fast_loads)).
 //!
 //! ### The flush answers, and generated code has to listen
 //!
 //! One thing has been added back, and it is per *region* rather than per guest
 //! instruction: a flush returns whether
-//! [`IrHost::spent`](crate::ir::IrHost::spent) stopped the replay at a
+//! [`IrHost::spent`](rsemu_ir::IrHost::spent) stopped the replay at a
 //! boundary, and `Compiler::flush` follows the call with a `test` and a
 //! `jcc` to a pad that leaves with `status::SPENT`. That is what lets a caller
 //! hand a block a tick budget it might not fit instead of refusing it one it
@@ -310,7 +310,7 @@
 //!   nothing where it is defined; a reader with no immediate form loads it
 //!   into the scratch register it would have copied it into anyway.
 //!
-//! A constant an [`InsnStart`](crate::ir::InsnStart) names is architectural
+//! A constant an [`InsnStart`](rsemu_ir::InsnStart) names is architectural
 //! state — a guest `li` — and keeps a home like any other temporary; its
 //! readers still take the immediate. Under [`Regs::Frame`] nothing is absent,
 //! and the immediate forms are used all the same.
@@ -346,13 +346,13 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::value::Width;
-use crate::ir::{
+use crate::PAGE_MASK;
+use crate::tlb::FastSet;
+use rsemu_core::value::Width;
+use rsemu_ir::{
     Allocation, Block, CallSites, Cond, Home, Inst, Liveness, MemOp, MemSpace, Opcode, RegBanks,
     Sign, Temp, Type, bitfield_parts, linear_scan_except,
 };
-use crate::jit::PAGE_MASK;
-use crate::jit::tlb::FastSet;
 
 use super::emit::{Alu, Asm, Cc, Fixup, Reg, Shift};
 use super::rt::{Event, off, status, vt};
@@ -408,7 +408,7 @@ impl ::core::fmt::Display for Refusal {
 /// * **`call_helper` that is not pure** — arbitrary Rust, and a barrier for
 ///   the register mapping (`ir`'s decision 4), which would owe a flush, a
 ///   publish and a commit ahead of it; nothing emits one. A **pure** one
-///   ([`HELPER_PURE`](crate::ir::HELPER_PURE)) is compiled — `compiles`
+///   ([`HELPER_PURE`](rsemu_ir::HELPER_PURE)) is compiled — `compiles`
 ///   answers for the opcode, and the lowering refuses the other kind — as a
 ///   call that is no region boundary: `cpu::arm::v7m::lift`'s soft-float and
 ///   DSP arithmetic.
@@ -524,7 +524,7 @@ pub struct Compiled {
 impl Compiled {
     /// How many of the host's slots, from zero, this code may write in place
     /// at an exit — so it may only be run against a host whose
-    /// [`FastMem::slot_store_plan`](crate::jit::FastMem::slot_store_plan)
+    /// [`FastMem::slot_store_plan`](crate::FastMem::slot_store_plan)
     /// covers that many. Zero for code that publishes through the call.
     #[inline]
     #[must_use]
@@ -633,7 +633,7 @@ pub enum Regs {
     /// Every temporary lives in the frame: the backend as it stood before the
     /// allocator, kept runnable.
     Frame,
-    /// Linear scan over the block's live intervals — [`linear_scan`](crate::ir::linear_scan).
+    /// Linear scan over the block's live intervals — [`linear_scan`](rsemu_ir::linear_scan).
     #[default]
     Scan,
 }
@@ -648,9 +648,9 @@ pub enum Regs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Slots {
     /// Every [`Opcode::GET_SLOT`] calls
-    /// [`IrHost::read_slot`](crate::ir::IrHost::read_slot). Always correct,
+    /// [`IrHost::read_slot`](rsemu_ir::IrHost::read_slot). Always correct,
     /// and the only choice for a host with no
-    /// [`FastMem::slot_plan`](crate::jit::FastMem::slot_plan).
+    /// [`FastMem::slot_plan`](crate::FastMem::slot_plan).
     #[default]
     Called,
     /// A read that cannot publish — see `Compiler::unbound` — loads the slot
@@ -669,7 +669,7 @@ pub enum Slots {
 /// Leaving a block publishes the exit boundary's live mapping — every guest
 /// register the block wrote is still in a temporary, and has to reach the
 /// host before anything can look. `rt`'s `publish` does that in Rust, one
-/// [`IrHost::write_slot`](crate::ir::IrHost::write_slot) per register, from a
+/// [`IrHost::write_slot`](rsemu_ir::IrHost::write_slot) per register, from a
 /// loop over the boundary's record. Under [`Exits::Stored`] the block does it
 /// itself, in the same order, with a load from the temporary frame and a
 /// store into the host's array per register, and marks the boundary published
@@ -684,7 +684,7 @@ pub enum Slots {
 pub enum Exits {
     /// The run-time publishes, through the call. Always correct, and the only
     /// choice for a host with no
-    /// [`FastMem::slot_store_plan`](crate::jit::FastMem::slot_store_plan).
+    /// [`FastMem::slot_store_plan`](crate::FastMem::slot_store_plan).
     #[default]
     Published,
     /// An exit stores its boundary's live mapping into the array the host
@@ -693,7 +693,7 @@ pub enum Exits {
     /// [`Engine`](super::rt::Engine) refuses to.
     Stored {
         /// How many slots, from zero, the host's promise covers —
-        /// [`SlotStorePlan::len`](crate::jit::SlotStorePlan::len). An exit
+        /// [`SlotStorePlan::len`](crate::SlotStorePlan::len). An exit
         /// naming a slot at or past this publishes through the call.
         slots: u32,
     },
@@ -742,7 +742,7 @@ pub fn compile_under(
 }
 
 /// [`compile_under`] for a host that answers
-/// [`FastMem::links`](crate::jit::FastMem::links) or not: with `links`, a
+/// [`FastMem::links`](crate::FastMem::links) or not: with `links`, a
 /// block that goes back to its own entry may do it without a call — see the
 /// module docs' "Direct self-links".
 ///
@@ -760,7 +760,7 @@ pub fn compile_linked(
 }
 
 /// [`compile_linked`] for a host that answers
-/// [`FastMem::defers_loads`](crate::jit::FastMem::defers_loads) or not: with
+/// [`FastMem::defers_loads`](crate::FastMem::defers_loads) or not: with
 /// `defer`, a load the inlined probe serves leaves generated code not at all
 /// — see the module docs' "Loads that do not leave".
 ///
@@ -821,7 +821,7 @@ const fn reg_of(n: u8) -> Reg {
 /// Whether this backend's lowering of `op` calls into the host *after*
 /// reading its operands and *before* writing its results.
 ///
-/// One of the two inputs [`linear_scan`](crate::ir::linear_scan) cannot check for itself, so it is one
+/// One of the two inputs [`linear_scan`](rsemu_ir::linear_scan) cannot check for itself, so it is one
 /// expression that can be read against the lowerings — and
 /// `the_call_map_the_allocator_is_given_matches_what_the_lowerings_emit`
 /// asserts it against the emitted bytes rather than against this list.
@@ -1147,7 +1147,7 @@ fn summary(range: &[Event]) -> Option<Event> {
 /// [`Opcode::GET_SLOT`] whose slot no boundary *ahead of it* binds.
 ///
 /// The condition is the whole of the soundness argument.
-/// [`IrHost::read_slot`](crate::ir::IrHost::read_slot) is not all a slot read
+/// [`IrHost::read_slot`](rsemu_ir::IrHost::read_slot) is not all a slot read
 /// does: `rt`'s `get_slot_thunk` first **publishes** when the pending
 /// boundary's live mapping names the slot, because the host's copy is then
 /// stale. A read made in place skips that thunk, so it may be made only where
@@ -1159,7 +1159,7 @@ fn summary(range: &[Event]) -> Option<Event> {
 /// the other direction on purpose: a boundary on a path the read is not
 /// reached by still counts.
 ///
-/// A frontend that keeps [`InsnStart::live`](crate::ir::InsnStart)'s
+/// A frontend that keeps [`InsnStart::live`](rsemu_ir::InsnStart)'s
 /// invariant reads a slot only while no boundary has bound it — once one has,
 /// it holds the temporary — so in practice this is every read, and
 /// `ir::hoist_slot_reads` refuses to move one for which it is not.
@@ -1167,7 +1167,7 @@ fn summary(range: &[Event]) -> Option<Event> {
 /// What such a read then *is*, is an ordinary instruction: it calls nothing,
 /// the host cannot observe it, and the value it produces is the one the call
 /// would have returned at the same point — the array is written only by
-/// [`IrHost::write_slot`](crate::ir::IrHost::write_slot), which runs inside a
+/// [`IrHost::write_slot`](rsemu_ir::IrHost::write_slot), which runs inside a
 /// thunk, by the host inside an access, and by an exit that stores its own
 /// boundary ([`Exits::Stored`]), after which no instruction of the block
 /// runs; the first two are where they were and the third is past every read.
@@ -1223,7 +1223,7 @@ fn descriptors(block: &Block) -> Box<[MemOp]> {
 /// a `mov` of an immediate, and `v` is that immediate as [`Compiler::write`]
 /// would have stored it: masked to the instruction's type and then to the
 /// temporary's own. A temporary assigned twice is not one of these — the block
-/// is malformed and [`verify`](crate::ir::verify) says so, but nothing obliges
+/// is malformed and [`verify`](rsemu_ir::verify) says so, but nothing obliges
 /// a caller to have run it, and `ir::Interp` would simply keep the later
 /// value.
 ///
@@ -1322,7 +1322,7 @@ struct Compiler<'a> {
     /// One more than the highest slot an exit emitted so far stores in place.
     stored: u32,
     /// Whether the host this is compiled for answers
-    /// [`FastMem::links`](crate::jit::FastMem::links).
+    /// [`FastMem::links`](crate::FastMem::links).
     links: bool,
     /// The self-link this block was found to have, if any.
     link: Option<Link>,
@@ -1999,7 +1999,7 @@ impl<'a> Compiler<'a> {
     /// home, in both places.
     ///
     /// The write-through is `ROADMAP.md` §9's precise-exception requirement in
-    /// this backend. A temporary an [`InsnStart`](crate::ir::InsnStart) names
+    /// this backend. A temporary an [`InsnStart`](rsemu_ir::InsnStart) names
     /// is read by the *exception path*, out of the frame, from outside the
     /// generated code — so it reaches the frame at its definition, once, and
     /// stays right for the rest of the block because the IR is SSA. Everything
@@ -2576,7 +2576,7 @@ impl<'a> Compiler<'a> {
     /// Not a region boundary ([`observed_call`]): nothing is flushed ahead of
     /// it, nothing published, nothing committed — exactly what `ir::Interp`
     /// does for a helper whose `aux` carries
-    /// [`HELPER_PURE`](crate::ir::HELPER_PURE). A helper that is not pure
+    /// [`HELPER_PURE`](rsemu_ir::HELPER_PURE). A helper that is not pure
     /// would owe all three, and is refused rather than half-lowered.
     ///
     /// The operands go through memory, one `mov` pair each, rather than
@@ -2585,7 +2585,7 @@ impl<'a> Compiler<'a> {
     /// another operand first. A failing helper leaves the block with
     /// [`status::HELPER`], and the run ends in its error.
     fn helper(&mut self, at: usize, inst: &Inst) -> Result<(), Refusal> {
-        if !crate::ir::helper_is_pure(inst.aux) {
+        if !rsemu_ir::helper_is_pure(inst.aux) {
             return Err(Refusal::Shape(
                 "only a pure helper is compiled; any other is a barrier this backend does not lower",
             ));
@@ -2607,7 +2607,7 @@ impl<'a> Compiler<'a> {
                 .mov_mr(Reg::Rbx, off::HELPER_ARGS + 8 * k as i32, Reg::Rax);
         }
         self.ctx_to_rdi();
-        self.asm.mov_ri32(Reg::Rsi, crate::ir::helper_id(inst.aux));
+        self.asm.mov_ri32(Reg::Rsi, rsemu_ir::helper_id(inst.aux));
         self.asm.mov_ri32(Reg::Rdx, srcs.len() as u32);
         self.call(vt::HELPER);
         self.asm.test_rr(Reg::Rax, Reg::Rax);
@@ -3012,7 +3012,7 @@ impl<'a> Compiler<'a> {
     /// Whether the inlined TLB probe is a correct answer for this access.
     ///
     /// Every condition is a case where the fast path and
-    /// [`Tlb::read`](crate::jit::Tlb::read) would not agree, rather than a
+    /// [`Tlb::read`](crate::Tlb::read) would not agree, rather than a
     /// case where the fast path would merely be slower:
     ///
     /// * A **segmented** access is translated before it reaches the TLB (x86's
@@ -3233,7 +3233,7 @@ impl<'a> Compiler<'a> {
     /// * **Write permission is a different bit from read permission**, so the
     ///   store set is a different table — [`off::ST_BASE`], not
     ///   [`off::TLB_BASE`] — and an entry in it was admitted on
-    ///   [`Perms::WRITE`](crate::core::space::Perms::WRITE) and on the guest
+    ///   [`Perms::WRITE`](rsemu_core::space::Perms::WRITE) and on the guest
     ///   MMU's own write permission.
     /// * **The architecture's first-write bookkeeping** — RISC-V's PTE dirty
     ///   bit — was done by the walk that filled the entry, because a store
@@ -3243,7 +3243,7 @@ impl<'a> Compiler<'a> {
     ///   admitted at all.
     ///
     /// The fourth cannot be settled in advance, and it is
-    /// [`vt::FAST_STORE`]: the [`RamStore`](crate::core::space::RamStore)'s own
+    /// [`vt::FAST_STORE`]: the [`RamStore`](rsemu_core::space::RamStore)'s own
     /// dirty bitmap, which a host pointer does not mark and which is the only
     /// record a framebuffer refresh or a live snapshot has; the guest-physical
     /// dirty log the dispatcher drains to invalidate translations of a page
@@ -3290,7 +3290,7 @@ impl<'a> Compiler<'a> {
             //
             // The slow path *does* mask, and the asymmetry is not an oversight:
             // there the value is handed to
-            // [`IrHost::store`](crate::ir::IrHost::store), whose contract says
+            // [`IrHost::store`](rsemu_ir::IrHost::store), whose contract says
             // it arrives already truncated to the access width, and a host is
             // entitled to rely on that. Here the only consumer is the `mov`.
             self.asm.store_trunc(Reg::Rdx, 0, Reg::Rax, bytes);

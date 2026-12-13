@@ -1,6 +1,6 @@
 //! A WebAssembly binary encoder: LEB128, instructions, sections, module.
 //!
-//! Safe Rust over `alloc`, and — like [`jit::arm64::emit`](crate::jit::arm64)
+//! Safe Rust over `alloc`, and — like [`jit::arm64::emit`](crate::arm64)
 //! — **not gated to any host**: encoding an instruction is arithmetic on
 //! integers, so it compiles and is tested everywhere. Nothing here executes
 //! anything.

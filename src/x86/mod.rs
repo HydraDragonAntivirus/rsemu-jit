@@ -1,10 +1,10 @@
-//! The x86-64 host backend: [`Block`](crate::ir::Block) in, machine code out.
+//! The x86-64 host backend: [`Block`](rsemu_ir::Block) in, machine code out.
 //!
 //! `ROADMAP.md` §9 lists `x86_64` first among the backends, and §9.1 puts the
 //! code generator *after* the software TLB and the block cache — which is why
 //! this landed after them and not before. All three are now here, and the
 //! third is the one that makes the first two worth having: a block executed
-//! through [`ir::Interp`](crate::ir::Interp) spends most of its time in
+//! through [`ir::Interp`](rsemu_ir::Interp) spends most of its time in
 //! opcode dispatch, so a chained cache in front of an interpreter saves
 //! dispatches that were never the expensive part.
 //!
@@ -13,12 +13,12 @@
 //! | file | what it is | `unsafe` |
 //! | --- | --- | --- |
 //! | [`emit`] | an x86-64 assembler over a `Vec<u8>` | no |
-//! | [`compile`](mod@compile) | one IR block lowered to that assembler, over the homes [`ir::linear_scan`](crate::ir::linear_scan) chose | no |
+//! | [`compile`](mod@compile) | one IR block lowered to that assembler, over the homes [`ir::linear_scan`](rsemu_ir::linear_scan) chose | no |
 //! | [`buf`] | the W^X `mmap`/`mprotect` code buffer | **yes** |
 //! | [`rt`] | the context, the thunks, and entering the code | **yes** |
 //!
 //! The register allocator itself is not one of them: it is
-//! [`ir::linear_scan`](crate::ir::linear_scan), because everything it decides
+//! [`ir::linear_scan`](rsemu_ir::linear_scan), because everything it decides
 //! is a property of the block rather than of a host, and the next backend
 //! should not write it again. What this module contributes is its two register
 //! banks — which registers it is willing to give away, and which of them a
@@ -53,18 +53,18 @@
 //! §9.1 says of the TLB that *"the fast path is inlined into generated code:
 //! mask, compare, add, load"*, and that everything else about the JIT is
 //! secondary to it. It is, for an access whose address the frontend hands over
-//! unsegmented: [`Tlb::fast_set`](crate::jit::Tlb::fast_set) publishes the
-//! entry array's base and mask, [`Tlb`](crate::jit::Tlb) precomputes a **host
+//! unsegmented: [`Tlb::fast_set`](crate::Tlb::fast_set) publishes the
+//! entry array's base and mask, [`Tlb`](crate::Tlb) precomputes a **host
 //! address** per entry, and the generated sequence is a null check, an
 //! alignment test, the index, the tag compare, an add, and the `mov`. A miss,
 //! an uncacheable page, a misaligned address or a big-endian region branches
 //! to the host's own path, which is the one that fills the entry.
 //!
-//! A host opts in by implementing [`FastMem`](crate::jit::FastMem), and what
+//! A host opts in by implementing [`FastMem`](crate::FastMem), and what
 //! it publishes is *its own* TLB — not a second one — so a hit and a miss
 //! resolve through the same entries and a fill made either way is seen by
 //! both. What the host still owes is the tick:
-//! [`FastMem::note_fast_load`](crate::jit::FastMem::note_fast_load) is called
+//! [`FastMem::note_fast_load`](crate::FastMem::note_fast_load) is called
 //! for every inlined access, and must charge exactly what that host's own
 //! aligned access charges, or compiled and interpreted execution stop agreeing
 //! on the cycle counter (`ROADMAP.md` §0).
@@ -73,7 +73,7 @@
 //! entries were admitted on write permission and, on a paged host, filled by a
 //! walk for a store rather than for a load. What a store owes on top of a load
 //! is one call rather than none:
-//! [`FastMem::note_fast_store`](crate::jit::FastMem::note_fast_store) pays the
+//! [`FastMem::note_fast_store`](crate::FastMem::note_fast_store) pays the
 //! tick, the `RamStore`'s own dirty bitmap and the guest-physical dirty log
 //! the block cache drains for self-modifying code. `RamStore::host_ptr` is
 //! still read-only as a Rust API, and that documentation's warning is still

@@ -66,10 +66,10 @@
 use ::core::ffi::c_void;
 use alloc::vec::Vec;
 
-use crate::core::error::{BusError, Error, Result};
-use crate::ir::{Block, Fault, InsnStart, IrHost, MemOp, Opcode, Outcome, RegSlot, Stretch};
-use crate::jit::dispatch::{Chain, Frontend, Step, StoreLog};
-use crate::jit::{BlockId, CodeRef, FastMem};
+use crate::dispatch::{Chain, Frontend, Step, StoreLog};
+use crate::{BlockId, CodeRef, FastMem};
+use rsemu_core::error::{BusError, Error, Result};
+use rsemu_ir::{Block, Fault, InsnStart, IrHost, MemOp, Opcode, Outcome, RegSlot, Stretch};
 
 use super::buf::{CodeBuf, DEFAULT_CAPACITY};
 use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_deferring};
@@ -89,7 +89,7 @@ pub mod status {
     /// The host's tick allowance was spent at a boundary, and the block left
     /// there. The context's `boundary_pc` is where the guest is standing.
     pub const SPENT: u64 = 4;
-    /// A pure helper's [`IrHost::call_helper`](crate::ir::IrHost::call_helper)
+    /// A pure helper's [`IrHost::call_helper`](rsemu_ir::IrHost::call_helper)
     /// failed. The run ends in that error, as `ir::Interp`'s does.
     pub const HELPER: u64 = 5;
 }
@@ -132,7 +132,7 @@ const fn error_of(code: u64) -> BusError {
 ///
 /// A compiled block carries these in a dense array rather than having
 /// `flush_thunk` read the IR again, and the difference is not tidiness. An
-/// [`Inst`](crate::ir::Inst) is wide — an `Option<Const>` alone is thirty-two
+/// [`Inst`](rsemu_ir::Inst) is wide — an `Option<Const>` alone is thirty-two
 /// bytes — so re-walking a 215-instruction block on every one of the hundred
 /// thousand times a hot trace runs streams megabytes of cold data past the
 /// cache. That was measured, as a **25% loss** against the code this replaced,
@@ -227,7 +227,7 @@ const _: () = assert!(::core::mem::size_of::<Event>() == 16);
 #[derive(Debug)]
 pub struct Ctx {
     /// The temporary frame: **at least** one `u64` per
-    /// [`Temp`](crate::ir::Temp) the block declares.
+    /// [`Temp`](rsemu_ir::Temp) the block declares.
     ///
     /// At least, and not exactly, because [`Engine`] keeps one buffer at the
     /// high-water mark of every block it has run rather than resizing it per
@@ -1111,7 +1111,7 @@ unsafe extern "sysv64" fn fast_store_thunk<H: IrHost + FastMem>(
 /// A pure helper: [`IrHost::call_helper`], and nothing else.
 ///
 /// No publish and no commit, which is what `ir::Interp` does for a helper
-/// whose `aux` carries [`HELPER_PURE`](crate::ir::HELPER_PURE) — and no
+/// whose `aux` carries [`HELPER_PURE`](rsemu_ir::HELPER_PURE) — and no
 /// flush ahead of it either, because a pure helper is not a point at which
 /// the host can observe anything (`compile`'s `plan`). Only pure helpers are
 /// compiled, so this is the only helper thunk there is.
@@ -1288,7 +1288,7 @@ pub struct EngineStats {
 
 /// The x86-64 backend: a code buffer, the blocks in it, and a way in.
 ///
-/// Mirrors [`Interp`](crate::ir::Interp)'s surface where the two overlap —
+/// Mirrors [`Interp`](rsemu_ir::Interp)'s surface where the two overlap —
 /// [`Engine::ticks`], [`Engine::boundaries`], [`Engine::mark`] — because a
 /// dispatcher reads exactly those off whichever engine ran the block, and a
 /// backend that reported them differently would make a run's retired
@@ -1382,7 +1382,7 @@ impl Engine {
     /// How blocks compiled from now on read a guest state slot.
     ///
     /// [`Slots::InPlace`] is for a host that publishes a
-    /// [`FastMem::slot_plan`], and [`Dispatcher`](crate::jit::Dispatcher) sets
+    /// [`FastMem::slot_plan`], and [`Dispatcher`](crate::Dispatcher) sets
     /// it from the host it is about to compile for, so nothing else has to.
     /// Blocks already compiled keep what they were compiled under, and this
     /// engine will not enter one that reads in place against a host with no
@@ -1396,7 +1396,7 @@ impl Engine {
     ///
     /// [`Exits::Stored`] is for a host that publishes a
     /// [`FastMem::slot_store_plan`], and
-    /// [`Dispatcher`](crate::jit::Dispatcher) sets it from the host it is
+    /// [`Dispatcher`](crate::Dispatcher) sets it from the host it is
     /// about to compile for, exactly as it sets [`Engine::set_slots`]. Blocks
     /// already compiled keep what they were compiled under, and this engine
     /// will not enter one that stores a slot in place against a host whose
@@ -1409,7 +1409,7 @@ impl Engine {
     /// Whether blocks compiled from now on may go back to their own entry
     /// without a call: for a host that answers
     /// [`FastMem::links`], which
-    /// [`Dispatcher`](crate::jit::Dispatcher) asks as it asks for
+    /// [`Dispatcher`](crate::Dispatcher) asks as it asks for
     /// [`Engine::set_exits`]. A block compiled this way still asks the host
     /// at run time ([`FastMem::link_room`]), so running it against one that
     /// says no is only the exit it always was.
@@ -1473,7 +1473,7 @@ impl Engine {
     /// it.
     ///
     /// The counterpart of
-    /// [`Interp::temp_value`](crate::ir::Interp::temp_value), and what a
+    /// [`Interp::temp_value`](rsemu_ir::Interp::temp_value), and what a
     /// backend-level differential compares — but not on every temporary, and
     /// the difference is the register allocator rather than an omission. A
     /// temporary the allocator kept in a host register is **gone** once the
@@ -1498,7 +1498,7 @@ impl Engine {
     /// output by running each block twice against two different fills.
     #[inline]
     #[must_use]
-    pub fn temp_value(&self, temp: crate::ir::Temp) -> Option<u64> {
+    pub fn temp_value(&self, temp: rsemu_ir::Temp) -> Option<u64> {
         // Through `is_live`, because a code-buffer reset clears the arena and
         // refills it: an index from before one names a different block's
         // allocation, and answering out of that would be a wrong answer rather
@@ -1614,7 +1614,7 @@ impl Engine {
     ///
     /// [`Error::Bus`] carrying [`BusError::Retry`] when the host asks to retry
     /// an access that can no longer be retried, exactly as
-    /// [`Interp::run`](crate::ir::Interp::run) does.
+    /// [`Interp::run`](rsemu_ir::Interp::run) does.
     pub fn run<H: IrHost + FastMem>(
         &mut self,
         block: &Block,
@@ -1634,7 +1634,7 @@ impl Engine {
     /// exit the generated code calls back into `chain`, and where that answers
     /// with a successor the code *jumps* to it — no epilogue, no prologue, no
     /// context rebuilt, no thunk table rebuilt. Those, and not the hash lookup
-    /// [`BlockCache::follow`](crate::jit::BlockCache::follow) already skipped,
+    /// [`BlockCache::follow`](crate::BlockCache::follow) already skipped,
     /// are what a block boundary costs.
     ///
     /// What comes back describes the **last** block of the chain: its
@@ -1653,7 +1653,7 @@ impl Engine {
     /// # Panics
     ///
     /// If `id` names no resident block. The caller has just found or inserted
-    /// it, so this is the same claim [`Dispatcher`](crate::jit::Dispatcher)
+    /// it, so this is the same claim [`Dispatcher`](crate::Dispatcher)
     /// makes everywhere else it reaches into the cache.
     pub fn run_chained<F, H>(
         &mut self,

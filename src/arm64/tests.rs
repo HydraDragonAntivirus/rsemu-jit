@@ -23,8 +23,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::value::Width;
-use crate::ir::{
+use rsemu_core::value::Width;
+use rsemu_ir::{
     Block, BlockBuilder, Const, Home, InsnStart, Liveness, MemOp, Opcode, RegSlot, Type,
 };
 

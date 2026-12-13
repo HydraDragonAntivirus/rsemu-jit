@@ -3,7 +3,7 @@
 //!
 //! `ROADMAP.md` §9.1's first mechanism is the software TLB, and the sentence
 //! that matters is *"the fast path is inlined into generated code: mask,
-//! compare, add, load"*. [`Tlb`](crate::jit::Tlb) is the table; this is how a
+//! compare, add, load"*. [`Tlb`](crate::Tlb) is the table; this is how a
 //! backend is allowed to read it.
 //!
 //! # Why the host publishes its own TLB rather than the backend owning one
@@ -22,7 +22,7 @@
 //! inlines only the case it can prove identical — an aligned, in-page load of
 //! at most eight bytes, unsegmented, in the ordinary memory space, hitting an
 //! entry that already resolves to plain little-endian RAM. Everything else
-//! calls [`IrHost::load`](crate::ir::IrHost::load) and gets the host's answer,
+//! calls [`IrHost::load`](rsemu_ir::IrHost::load) and gets the host's answer,
 //! including the fill that makes the *next* access fast.
 //!
 //! # What a host with a *guest* MMU owes on top of that
@@ -48,7 +48,7 @@
 //! silent when they are wrong: a **protection check the topology knows nothing
 //! about** (RISC-V's PMP, whose answer may differ within one page — see
 //! `mmu::pmp_page_uniform`), and the guest's own **fence**, which is
-//! [`Epoch::translation`](crate::jit::Epoch::translation) and rides in the tag
+//! [`Epoch::translation`](crate::Epoch::translation) and rides in the tag
 //! rather than costing a flush.
 //!
 //! # Not implementing this is the default
@@ -60,7 +60,7 @@
 //! its own loads would make compiled and interpreted execution disagree, which
 //! is the one thing this crate does not tolerate.
 
-use crate::jit::tlb::FastSet;
+use crate::tlb::FastSet;
 
 /// The parts of a host's memory path a backend may inline, for one access
 /// type.
@@ -76,14 +76,14 @@ pub struct MemPlan {
     /// through.
     ///
     /// Valid for as long as the borrow it came from, and until the TLB is
-    /// flushed. A flush comes from [`Tlb::sync`](crate::jit::Tlb::sync), which
+    /// flushed. A flush comes from [`Tlb::sync`](crate::Tlb::sync), which
     /// a host calls at a block boundary — never inside one — so a plan taken
     /// at the top of a block stays good for that block.
     pub set: FastSet,
     /// Everything a hit's tag carries besides the page number: the world those
     /// accesses happen in, and the stamp of the guest MMU's generation.
     ///
-    /// [`Tlb::tag_bits`](crate::jit::Tlb::tag_bits) is what produces it, and a
+    /// [`Tlb::tag_bits`](crate::Tlb::tag_bits) is what produces it, and a
     /// backend must load it per block rather than bake it in: the stamp moves
     /// every time the guest fences its translations.
     pub tag: u64,
@@ -108,7 +108,7 @@ pub struct SlotPlan {
 /// `read_slot` — which a host may be able to make for fewer slots than it can
 /// read in place, or for none.
 ///
-/// [`IrHost::write_slot`]: crate::ir::IrHost::write_slot
+/// [`IrHost::write_slot`]: rsemu_ir::IrHost::write_slot
 #[derive(Debug, Clone, Copy)]
 pub struct SlotStorePlan {
     /// The address of slot zero, **with write provenance** — taken with
@@ -151,7 +151,7 @@ pub trait FastMem {
     /// something an inlined store would otherwise skip in silence:
     ///
     /// * the entry was admitted on
-    ///   [`Perms::WRITE`](crate::core::space::Perms::WRITE), and on the guest
+    ///   [`Perms::WRITE`](rsemu_core::space::Perms::WRITE), and on the guest
     ///   MMU's own **write** permission — a different bit from the read one, in
     ///   a different set;
     /// * whatever the architecture owes a *first* write to a page has already
@@ -188,7 +188,7 @@ pub trait FastMem {
     }
 
     /// Where this host keeps its guest state slots, if a backend may read one
-    /// without calling [`IrHost::read_slot`](crate::ir::IrHost::read_slot).
+    /// without calling [`IrHost::read_slot`](rsemu_ir::IrHost::read_slot).
     ///
     /// Returning `Some` is a promise about that method: for every slot a
     /// block run against this host names, it returns exactly the `u64` at
@@ -211,7 +211,7 @@ pub trait FastMem {
     }
 
     /// Where a backend may **write** a guest state slot without calling
-    /// [`IrHost::write_slot`](crate::ir::IrHost::write_slot).
+    /// [`IrHost::write_slot`](rsemu_ir::IrHost::write_slot).
     ///
     /// What it is for is a block's exit. Leaving a block materializes the
     /// exit boundary's live mapping — every guest register the block wrote —
@@ -253,11 +253,11 @@ pub trait FastMem {
     ///
     /// * **the tick**, exactly as [`FastMem::note_fast_load`] charges one;
     /// * **the store's dirty bitmap**, which
-    ///   [`RamStore::write_at`](crate::core::space::RamStore::write_at) would
+    ///   [`RamStore::write_at`](rsemu_core::space::RamStore::write_at) would
     ///   have marked and a host pointer does not — the only record a
     ///   framebuffer refresh or a live snapshot has (`ROADMAP.md` §4.1);
     /// * **the guest-physical dirty log**
-    ///   ([`StoreLog`](crate::jit::StoreLog)), which the dispatcher drains at
+    ///   ([`StoreLog`](crate::StoreLog)), which the dispatcher drains at
     ///   the next block boundary to invalidate translations of the page just
     ///   written. A guest that writes its own code — Linux does, in module
     ///   loading and in alternatives patching — depends on it.
@@ -276,7 +276,7 @@ pub trait FastMem {
     /// One aligned load was served inline; charge for it.
     ///
     /// Called once per inlined access, in place of everything
-    /// [`IrHost::load`](crate::ir::IrHost::load) would have done, so this must
+    /// [`IrHost::load`](rsemu_ir::IrHost::load) would have done, so this must
     /// account for exactly what that path accounts for and no more: on the
     /// RISC-V harness one tick, because one bus access is one cycle; on the
     /// x86 one the bus-clock count. Getting it wrong is a cycle-counter
@@ -301,8 +301,8 @@ pub trait FastMem {
     ///   hand over every run it owes, in order, at its next call into the
     ///   host.
     ///
-    /// [`Opcode::GOTO_TB`]: crate::ir::Opcode::GOTO_TB
-    /// [`IrHost::stretch`]: crate::ir::IrHost::stretch
+    /// [`Opcode::GOTO_TB`]: rsemu_ir::Opcode::GOTO_TB
+    /// [`IrHost::stretch`]: rsemu_ir::IrHost::stretch
     fn links(&self) -> bool {
         false
     }
@@ -322,7 +322,7 @@ pub trait FastMem {
     /// [`FastMem::fast_loads`] rather than from per-load notes. Default no:
     /// the host hears of every hit.
     ///
-    /// [`IrHost::charge`]: crate::ir::IrHost::charge
+    /// [`IrHost::charge`]: rsemu_ir::IrHost::charge
     fn defers_loads(&self) -> bool {
         false
     }
@@ -346,7 +346,7 @@ pub trait FastMem {
     /// Asked once per block entered through a chain, at the first round's
     /// end, and only of a host that answers [`FastMem::links`].
     ///
-    /// [`IrHost::headroom`]: crate::ir::IrHost::headroom
+    /// [`IrHost::headroom`]: rsemu_ir::IrHost::headroom
     fn link_room(&mut self) -> u64 {
         0
     }

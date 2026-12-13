@@ -9,13 +9,13 @@
 //!
 //! # The machine this compiles to
 //!
-//! The same one [`jit::x86::compile`](mod@crate::jit::x86::compile) targets, in
+//! The same one [`jit::x86::compile`](mod@crate::x86::compile) targets, in
 //! every respect that is not the instruction set — and that is deliberate,
 //! because the parts that are *not* per-host are the parts that were expensive
 //! to get right:
 //!
 //! * **Temporaries live where [`linear_scan`] puts them.** The allocator is
-//!   [`ir::linear_scan`](crate::ir::linear_scan), shared, because everything
+//!   [`ir::linear_scan`](rsemu_ir::linear_scan), shared, because everything
 //!   it decides is a property of the block. What a backend contributes is its
 //!   two register banks — `SAVED` and `VOLATILE` — and its `calls_inside`
 //!   map.
@@ -151,21 +151,21 @@
 //! and [`FastMem::note_fast_store`] pays the tick, the `RamStore`'s own dirty
 //! bitmap and the guest-physical dirty log.
 //!
-//! [`FastMem::note_fast_load`]: crate::jit::FastMem::note_fast_load
-//! [`FastMem::note_fast_store`]: crate::jit::FastMem::note_fast_store
-//! [`FastSet`]: crate::jit::FastSet
+//! [`FastMem::note_fast_load`]: crate::FastMem::note_fast_load
+//! [`FastMem::note_fast_store`]: crate::FastMem::note_fast_store
+//! [`FastSet`]: crate::FastSet
 
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::value::Width;
-use crate::ir::{
+use crate::PAGE_MASK;
+use crate::tlb::FastSet;
+use rsemu_core::value::Width;
+use rsemu_ir::{
     Allocation, Block, CallSites, Cond, Home, InsnStart, Inst, Liveness, MemOp, MemSpace, Opcode,
     RegBanks, Sign, Temp, Type, bitfield_parts, linear_scan,
 };
-use crate::jit::PAGE_MASK;
-use crate::jit::tlb::FastSet;
 
 use super::abi::{Event, off, status, vt};
 use super::emit::{Asm, Cond as Cc, Fixup, Logic, Reg, ShiftOp, VReg};
@@ -409,7 +409,7 @@ pub enum Regs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Slots {
     /// Every [`Opcode::GET_SLOT`] calls
-    /// [`IrHost::read_slot`](crate::ir::IrHost::read_slot).
+    /// [`IrHost::read_slot`](rsemu_ir::IrHost::read_slot).
     #[default]
     Called,
     /// A read that cannot publish — see `reads_in_place` — loads the slot
@@ -433,7 +433,7 @@ pub enum Exits {
     /// refuses to.
     Stored {
         /// How many slots, from zero, the host's promise covers —
-        /// [`SlotStorePlan::len`](crate::jit::SlotStorePlan::len).
+        /// [`SlotStorePlan::len`](crate::SlotStorePlan::len).
         slots: u32,
     },
 }
@@ -481,7 +481,7 @@ pub fn compile_under(
 }
 
 /// [`compile_under`] for a host that answers
-/// [`FastMem::links`](crate::jit::FastMem::links) or not: with `links`, a
+/// [`FastMem::links`](crate::FastMem::links) or not: with `links`, a
 /// block that goes back to its own entry may do it without a call —
 /// `jit::x86::compile`'s "Direct self-links", which this backend's
 /// `Compiler::link` transcribes.
@@ -855,7 +855,7 @@ struct Compiler<'a> {
     /// One more than the highest slot an exit emitted so far stores in place.
     stored: u32,
     /// Whether the host this is compiled for answers
-    /// [`FastMem::links`](crate::jit::FastMem::links).
+    /// [`FastMem::links`](crate::FastMem::links).
     links: bool,
 }
 
@@ -1898,12 +1898,12 @@ impl<'a> Compiler<'a> {
     /// Not a region boundary ([`observed_call`]): nothing is flushed ahead of
     /// it, nothing published, nothing committed, which is what `ir::Interp`
     /// does for a helper whose `aux` carries
-    /// [`HELPER_PURE`](crate::ir::HELPER_PURE). A helper that is not pure
+    /// [`HELPER_PURE`](rsemu_ir::HELPER_PURE). A helper that is not pure
     /// would owe all three, and is refused rather than half-lowered. A
     /// failing helper leaves the block with [`status::HELPER`], and the run
     /// ends in its error.
     fn helper(&mut self, at: usize, inst: &Inst) -> Result<(), Refusal> {
-        if !crate::ir::helper_is_pure(inst.aux) {
+        if !rsemu_ir::helper_is_pure(inst.aux) {
             return Err(Refusal::Shape(
                 "only a pure helper is compiled; any other is a barrier this backend does not lower",
             ));
@@ -1925,7 +1925,7 @@ impl<'a> Compiler<'a> {
         }
         self.ctx_to_arg();
         self.asm
-            .mov_imm(Reg::X1, u64::from(crate::ir::helper_id(inst.aux)));
+            .mov_imm(Reg::X1, u64::from(rsemu_ir::helper_id(inst.aux)));
         self.asm.mov_imm(Reg::X2, srcs.len() as u64);
         self.call(vt::HELPER);
         let ok = self.asm.cbz(64, Reg::X0, true);
@@ -2199,7 +2199,7 @@ impl<'a> Compiler<'a> {
     /// Whether the inlined TLB probe is a correct answer for this access.
     ///
     /// Every condition is a case where the fast path and
-    /// [`Tlb::read`](crate::jit::Tlb::read) would not agree, rather than a
+    /// [`Tlb::read`](crate::Tlb::read) would not agree, rather than a
     /// case where the fast path would merely be slower: a **segmented** access
     /// is translated before it reaches the TLB, a **separate I/O space** is not
     /// what the TLB fronts, and a width that is not a whole power of two up to

@@ -26,7 +26,7 @@
 //! is an [`Embedder`] call, whose arguments are a byte slice, a `&mut [u8]`
 //! and a `&mut dyn Env`; the raw pointer a browser needs to route an import
 //! back into this `Env` is minted and consumed entirely inside
-//! [`crate::wasm`], which is the `ffi` site CLAUDE.md already sanctions. Not
+//! [`rsemu::wasm`](https://docs.rs/rsemu/latest/rsemu/wasm/index.html), which is the `ffi` site CLAUDE.md already sanctions. Not
 //! an eighth site, and nothing in `jit/` names one.
 //!
 //! # Two ways to run a module
@@ -34,9 +34,9 @@
 //! [`Engine::run`] asks the [`Embedder`] first and falls back to
 //! [`exec`]. Which one ran is a *statistic*
 //! ([`EngineStats::embedded`]) and never a behaviour: a guest cannot tell,
-//! and `tests/riscv_virt_engines.rs` is what says so. The reference executor
+//! and `rsemu-dev-platform/tests/riscv_virt_engines.rs` is what says so. The reference executor
 //! keeps its second job either way — it is the oracle a browser run is
-//! compared against, which is what `web/check.mjs`'s JIT section does with a
+//! compared against, which is what `rsemu/web/check.mjs`'s JIT section does with a
 //! whole guest and a state hash.
 //!
 //! # Bounded, with eviction
@@ -54,9 +54,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::error::{BusError, Error, Result};
-use crate::ir::{Block, Fault, IrHost, MemOp, Opcode, Outcome, RegSlot, Temp};
-use crate::jit::cache::CodeRef;
+use crate::cache::CodeRef;
+use rsemu_core::error::{BusError, Error, Result};
+use rsemu_ir::{Block, Fault, IrHost, MemOp, Opcode, Outcome, RegSlot, Temp};
 
 use super::abi::{answer, func, note, status, temp_offset};
 use super::compile::{Compiled, Refusal, compile};
@@ -66,7 +66,7 @@ use super::exec::{self, Env, Program};
 /// How many modules an engine keeps by default.
 ///
 /// A module per block, so this is a block cache in front of a block cache and
-/// it does not need to be large: the outer [`BlockCache`](crate::jit::BlockCache)
+/// it does not need to be large: the outer [`BlockCache`](crate::BlockCache)
 /// holds tens of thousands of blocks and this holds the ones that were hot
 /// enough to be compiled recently. Eviction costs a recompile, not a wrong
 /// answer.
@@ -119,7 +119,7 @@ struct Slot {
 
 /// The run state a block's imports maintain.
 ///
-/// Field for field what [`Interp`](crate::ir::Interp) holds, because a
+/// Field for field what [`Interp`](rsemu_ir::Interp) holds, because a
 /// compiled run and an interpreted one have to be indistinguishable to the
 /// guest and the easiest way to be sure is to keep the same state under the
 /// same names.
@@ -256,7 +256,7 @@ impl Engine {
 
     /// Whether `code` still names a resident module.
     ///
-    /// The same question [`jit::x86::rt`](crate::jit) asks of its code buffer,
+    /// The same question [`jit::x86::rt`](crate) asks of its code buffer,
     /// answered per slot rather than per buffer: an eviction bumps one slot's
     /// generation, so a `CodeRef` into it stops matching and the dispatcher
     /// recompiles.

@@ -1,7 +1,7 @@
 use super::*;
-use crate::core::error::BusError;
-use crate::core::space::{AccessPurpose, Region, RomStore, UnassignedPolicy};
 use alloc::sync::Arc;
+use rsemu_core::error::BusError;
+use rsemu_core::space::{AccessPurpose, Region, RomStore, UnassignedPolicy};
 
 const BASE: u64 = 0x2000_0000;
 const SIZE: u64 = 8 * PAGE_SIZE;
@@ -267,7 +267,7 @@ fn a_hit_returns_what_the_address_space_would_have_returned() {
 /// the fill can stand in for consulting it.
 #[test]
 fn a_store_served_from_an_entry_breaks_a_reservation_over_its_bytes() {
-    use crate::core::space::MonitorSlot;
+    use rsemu_core::space::MonitorSlot;
 
     let (mut tlb, _ram) = tlb();
     let space = Arc::clone(tlb.space());
@@ -434,7 +434,7 @@ fn a_rom_page_is_remembered_as_uncacheable_rather_than_reprobed() {
     space
         .topology()
         .map(
-            Region::rom("rom", rom, crate::core::space::RomWrite::Ignore),
+            Region::rom("rom", rom, rsemu_core::space::RomWrite::Ignore),
             BASE + SIZE,
         )
         .expect("the rom maps");
