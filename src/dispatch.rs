@@ -950,7 +950,7 @@ impl Dispatcher {
 
     /// The same dispatcher, compiling blocks to WebAssembly with `engine`.
     ///
-    /// An alternative to [`Dispatcher::with_backend`] and not an addition:
+    /// An alternative to [`Dispatcher::with_backend`](https://docs.rs/rsemu-jit/latest/rsemu_jit/struct.Dispatcher.html#method.with_backend) and not an addition:
     /// a block's [`CodeRef`](crate::CodeRef) is stored once in the block
     /// cache and means something different to each backend, so attaching this
     /// one **clears** a native one that was already there rather than leaving

@@ -152,6 +152,8 @@
 //! `rsemu/benches/wasm_jit_embedder.rs` takes the left and `rsemu/web/check.mjs` §1c takes
 //! the right. `rsemu/docs/techniques/wasm-jit.md` has the fixture, the caveats and
 //! the three mechanisms that would move the number.
+//!
+//! [`Chain`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/struct.Chain.html
 
 pub mod abi;
 pub mod compile;

@@ -18,7 +18,7 @@
 //! | `rt` | entering the code | **yes** | **yes** |
 //!
 //! **Three of the five compile everywhere**, and that is a deliberate
-//! difference from [`jit::x86`](crate::x86), whose whole module is gated
+//! difference from [`jit::x86`](https://docs.rs/rsemu-jit/latest/rsemu_jit/x86/index.html), whose whole module is gated
 //! to its host. Encoding an instruction and lowering a block are arithmetic on
 //! integers; only *executing* the result needs the machine. Splitting it that
 //! way means the encoding assertions, the refusal coverage and the register

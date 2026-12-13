@@ -1,7 +1,7 @@
 //! The contract a generated module is compiled against: its imports, its
 //! signature, its frame, and the status codes it returns.
 //!
-//! This is [`jit::arm64::abi`](crate::arm64::abi) for a host that has no
+//! This is [`jit::arm64::abi`](https://docs.rs/rsemu-jit/latest/rsemu_jit/arm64/abi/index.html) for a host that has no
 //! registers and no pointers — and it carries **no `unsafe`**, which is the
 //! whole difference. A native backend's boundary is a `Ctx` pointer generated
 //! code dereferences; here the boundary is a *wasm import*, and an argument

@@ -9,7 +9,7 @@
 //!
 //! # The machine this compiles to
 //!
-//! The same one [`jit::x86::compile`](mod@crate::x86::compile) targets, in
+//! The same one [`jit::x86::compile`](https://docs.rs/rsemu-jit/latest/rsemu_jit/x86/compile/index.html) targets, in
 //! every respect that is not the instruction set — and that is deliberate,
 //! because the parts that are *not* per-host are the parts that were expensive
 //! to get right:
