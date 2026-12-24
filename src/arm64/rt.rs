@@ -30,6 +30,7 @@ use ::core::ffi::c_void;
 use alloc::vec::Vec;
 
 use crate::dispatch::{Chain, Frontend, Step, StoreLog};
+use crate::jump::{Ctl, Jump, Jumps, Table};
 use crate::{BlockId, CodeRef, FastMem};
 use rsemu_core::error::{BusError, Error, Result};
 use rsemu_ir::{Block, Fault, IrHost, Outcome};
@@ -91,6 +92,9 @@ pub struct Linkage {
 /// The TLB parameters are re-taken, and that is not tidiness: `Frontend::enter`
 /// can walk a guest page table, a walk can miss and fill, and a fill can
 /// replace the table the inlined probe reads.
+// Never inlined: `jump_thunk` ends in it, and with its body pulled in the
+// jump that does not need it would pay for its frame.
+#[inline(never)]
 unsafe extern "C" fn chain_thunk<F, H>(raw: *mut c_void) -> u64
 where
     F: Frontend<H> + ?Sized,
@@ -100,13 +104,21 @@ where
     // code with; `c.host` is the `&mut H` it was called with; `c.block` is the
     // block this context was last opened on, which `Chain::step` keeps
     // resident (it never inserts, and it re-points this field before anything
-    // can invalidate what it named); and `c.chain_ctl` is the `&mut Chain` the
-    // same call was given. All four are live for the whole call and name four
-    // distinct objects, so the references taken here do not alias.
+    // can invalidate what it named); and `c.chain_ctl` is the `Ctl` the same
+    // call holds, naming the `&mut Chain` it was given. All of them are live
+    // for the whole call and name distinct objects, so the references taken
+    // here do not alias.
     unsafe {
         let c = super::abi::ctx_of(raw);
         let block = &*c.block;
-        let chain = &mut *c.chain_ctl.cast::<Chain<'_, F, H>>();
+        let ctl = &mut *c.chain_ctl.cast::<Ctl>();
+        let chain = &mut *ctl.chain.cast::<Chain<'_, F, H>>();
+        // The blocks entered through the jump table, which are steps this
+        // chain did not make either — and the last of them is the block
+        // this step closes.
+        if let Some((blocks, insns, id)) = ctl.jumps.settle() {
+            chain.jumped(blocks, insns, id);
+        }
         // The rounds a direct self-link took, which are steps this chain did
         // not make; their runs were handed over ahead of this block's exit
         // flush, which every way out of it passes first.
@@ -134,8 +146,13 @@ where
             // block's own status is what the run reports.
             _ => None,
         };
-        let Step::Go { id, code, entry } = chain.step(next, retired, super::abi::host_of::<H>(c))
-        else {
+        let step = chain.step(next, retired, super::abi::host_of::<H>(c));
+        // A step that took a block out of the cache: the table names blocks
+        // by address, so it forgets all of them.
+        if chain.take_stale() {
+            ctl.jumps.forget();
+        }
+        let Step::Go { id, code, entry } = step else {
             return 0;
         };
         let Some(block) = chain.block(id) else {
@@ -145,6 +162,20 @@ where
             return 0;
         };
         c.block = ::core::ptr::from_ref(block);
+        // What the chain may still enter without a step, and — where a
+        // probe missed at this boundary — the block it went on to, for the
+        // next one that asks.
+        ctl.jumps.budget = chain.link_budget();
+        ctl.jumps.fill(|| Jump {
+            target: entry,
+            block: c.block as u64,
+            events: code.events,
+            event_count: u64::from(code.event_count),
+            entry_pc: block.entry_pc,
+            note: super::abi::host_of::<H>(c).jump_note(),
+            id: Some(id),
+            ..Jump::default()
+        });
         c.events = code.events as *const Event;
         c.event_count = u64::from(code.event_count);
         // Everything `Engine::run` sets afresh for a block, set afresh. The
@@ -179,6 +210,119 @@ where
     }
 }
 
+/// [`publish`] for the boundary a context has pending, out of line: an exit
+/// that could not store its own boundary is the uncommon one, and the loop
+/// kept inline would cost [`jump_thunk`] a frame on every call.
+///
+/// # Safety
+///
+/// As [`jump_thunk`]: `c` is the live context, naming a live block, a frame
+/// of at least that block's temporaries, and the host.
+#[cold]
+#[inline(never)]
+unsafe fn publish_pending<H: IrHost + FastMem>(c: &mut Ctx) {
+    // SAFETY: the caller's obligation, stated above; the three references
+    // name three objects distinct from the context and from each other.
+    unsafe {
+        let block = &*c.block;
+        let temps = super::abi::temps_of(c, block.temp_count());
+        let host = super::abi::host_of::<H>(c);
+        publish(c, block, temps, host);
+    }
+}
+
+/// The jump table, from the inside: what a block's exit reaches in place of
+/// [`chain_thunk`] when the host answers [`FastMem::jumps`].
+///
+/// A leaf on the path that matters. Where the host gives a jump key for this
+/// boundary and the chain has already stepped to the same PC under the same
+/// key, the successor is opened here — the fields `chain_thunk` sets for a
+/// block, from the table's copy of them — and its chain entry returned,
+/// with no step made; `crate::jump` has why that is the same run. Anything
+/// else is the step: `chain_thunk`, which also fills the table.
+///
+/// The chain is told afterwards ([`Chain::jumped`]), by the next step,
+/// which every way out of generated code under a chain ends in.
+unsafe extern "C" fn jump_thunk<F, H>(raw: *mut c_void) -> u64
+where
+    F: Frontend<H> + ?Sized,
+    H: IrHost + StoreLog + FastMem,
+{
+    // SAFETY: as `chain_thunk`, whose obligations these are: `raw` is the
+    // live context, `c.host` the `&mut H` the run was entered with,
+    // `c.block` the block this context was last opened on, and
+    // `c.chain_ctl` the `Ctl` `Engine::run_chained` holds for the whole
+    // call, naming the chain it was given. Distinct objects, so the
+    // references do not alias, and none outlives the labelled block — the
+    // step is made after it, from the raw pointer.
+    //
+    // A table entry's addresses are dereferenced by what runs next, not
+    // here, and they are live for it: the entry was filled in this entry
+    // into generated code, from a `Step::Go`, and every step since that
+    // removed a block from the cache forgot the table (`Jumps::forget`);
+    // the code buffer does not change while generated code runs.
+    unsafe {
+        'step: {
+            let c = super::abi::ctx_of(raw);
+            let ctl = &mut *c.chain_ctl.cast::<Ctl>();
+            // The chain's own count: this block is one more, and a step
+            // here would end the chain on it (or on its exit flag, which is
+            // a budget of none).
+            if ctl.jumps.pending().wrapping_add(c.linked) >= ctl.jumps.budget {
+                break 'step;
+            }
+            if !matches!(c.out_status, status::EXIT | status::GOTO | status::LOOKUP) {
+                break 'step;
+            }
+            // Before the host is asked anything about guest state, and
+            // before the successor is found in it. Almost always done by
+            // the exit itself.
+            if c.published == 0 {
+                publish_pending::<H>(c);
+            }
+            let pc = if c.out_status == status::EXIT {
+                let chain = &*ctl.chain.cast::<Chain<'_, F, H>>();
+                super::abi::host_of::<H>(c).read_slot(chain.pc_slot()) as u64
+            } else {
+                c.out_pc
+            };
+            let Some(key) = super::abi::host_of::<H>(c).jump_key(pc) else {
+                break 'step;
+            };
+            // Every exit is preceded by one boundary that begins no guest
+            // instruction, as `chain_thunk` counts what retired.
+            let retired = c.boundaries.saturating_sub(1);
+            let Some(e) = ctl.jumps.take(pc, key, retired) else {
+                break 'step;
+            };
+            // What `chain_thunk` does around a step that goes on, for the
+            // block the step would have gone on to.
+            c.block = e.block as *const Block;
+            c.events = e.events as *const Event;
+            c.event_count = e.event_count;
+            let host = super::abi::host_of::<H>(c);
+            host.jump_taken(e.note);
+            let (plan, stores) = host.mem_plans();
+            c.tlb_base = plan.map_or(::core::ptr::null(), |p| p.set.base);
+            c.tlb_mask = plan.map_or(0, |p| p.set.mask);
+            c.tag_bits = plan.map_or(0, |p| p.tag);
+            c.st_base = stores.map_or(::core::ptr::null(), |p| p.set.base);
+            c.st_mask = stores.map_or(0, |p| p.set.mask);
+            c.st_tag = stores.map_or(0, |p| p.tag);
+            c.ticks = 0;
+            c.retired = 0;
+            c.boundaries = 0;
+            c.boundary_pc = e.entry_pc;
+            c.mark = -1;
+            c.committed = 0;
+            c.blocks_run = c.blocks_run.wrapping_add(1);
+            c.link_room = LINK_UNASKED;
+            return e.target;
+        }
+        chain_thunk::<F, H>(raw)
+    }
+}
+
 /// Ask how far a block may go round through its direct self-link: the
 /// chain's budget ([`Chain::link_budget`]) and the host's room
 /// ([`FastMem::link_room`]), kept in the context; the room is returned.
@@ -194,8 +338,14 @@ where
     // distinct objects.
     unsafe {
         let c = super::abi::ctx_of(raw);
-        let chain = &*c.chain_ctl.cast::<Chain<'_, F, H>>();
-        let budget = chain.link_budget();
+        let ctl = &*c.chain_ctl.cast::<Ctl>();
+        let chain = &*ctl.chain.cast::<Chain<'_, F, H>>();
+        // What the chain's own count leaves, less the blocks it has not
+        // been told of yet: the rounds and the jumps taken since its last
+        // step.
+        let budget = chain
+            .link_budget()
+            .saturating_sub(c.linked.wrapping_add(ctl.jumps.pending()));
         let host = super::abi::host_of::<H>(c);
         let room = if budget != 0 && host.links() {
             host.link_room()
@@ -247,6 +397,12 @@ pub struct Engine {
     boundaries: u64,
     mark: Option<u32>,
     stats: EngineStats,
+    /// The jump table's storage, kept between runs so that a run does not
+    /// allocate one. `None` until a host that answers [`FastMem::jumps`] is
+    /// run chained.
+    jumps: Option<Table>,
+    /// A generation no entry in [`Engine::jumps`] carries, for the next run.
+    jump_generation: u64,
 }
 
 impl Engine {
@@ -275,6 +431,8 @@ impl Engine {
             boundaries: 0,
             mark: None,
             stats: EngineStats::default(),
+            jumps: None,
+            jump_generation: 1,
         })
     }
 
@@ -524,17 +682,39 @@ impl Engine {
     {
         let block = chain.block(id).expect("the entry block is resident");
         let block: *const Block = ::core::ptr::from_ref(block);
-        let hook = (
-            chain_thunk::<F, H> as ChainFn,
-            ::core::ptr::from_mut(chain).cast::<c_void>(),
-        );
+        // The chain and its jump table, which the thunks reach through the
+        // context. A table only for a host that jumps: for any other the
+        // exit calls the step itself, as it always did.
+        let jumping = host.jumps();
+        let mut ctl = Ctl {
+            jumps: if jumping {
+                Jumps::new(self.jumps.take(), self.jump_generation, chain.link_budget())
+            } else {
+                Jumps::off()
+            },
+            chain: ::core::ptr::from_mut(chain).cast::<c_void>(),
+        };
+        let thunk = if jumping {
+            jump_thunk::<F, H> as ChainFn
+        } else {
+            chain_thunk::<F, H> as ChainFn
+        };
+        let hook = (thunk, ::core::ptr::from_mut(&mut ctl).cast::<c_void>());
         let links = link_thunk::<F, H> as LinkFn;
         // SAFETY: `block` names a `Block` the chain's own cache holds, and the
         // chain outlives this call. What keeps it valid for the whole run is
         // `Chain::step`'s contract: it never inserts, so the cache's slot
         // vector never reallocates, and it re-points the context at its
         // successor before anything can invalidate the block it replaced.
-        unsafe { self.enter_at(block, code, host, Some(hook), Some(links)) }
+        // `ctl` is a local that outlives the call, and nothing but the
+        // thunks reaches it while generated code runs.
+        let outcome = unsafe { self.enter_at(block, code, host, Some(hook), Some(links)) };
+        if jumping {
+            let (table, generation) = ctl.jumps.into_parts();
+            self.jumps = table;
+            self.jump_generation = generation;
+        }
+        outcome
     }
 
     /// Enter `block`'s compiled code, with or without a link hook — and, with

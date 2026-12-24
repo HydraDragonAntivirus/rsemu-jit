@@ -56,6 +56,30 @@
 //! separately from [`DispatchStats::chained`], because the two were the same
 //! number for as long as chaining meant only a lookup skipped.
 //!
+//! # A jump: the boundary a chain has crossed before
+//!
+//! A link still makes the step. It is a call from generated code into
+//! [`Chain::step`], and everything in the list above happens in it; what it
+//! saves is the unwinding around it. For most guests that is the right
+//! place to stop, because the step is where a guest's own entry work is
+//! charged. But a host whose entry work is *validation* rather than
+//! accounting — source bytes compared, a mode bit read — makes the same
+//! step to the same answer every time a call returns or a switch
+//! dispatches, and an exit to a run-time target has more successors than a
+//! block has patched exits ([`EXITS`](crate::EXITS)), so each of those is a
+//! hash lookup as well.
+//!
+//! For a host that says so ([`FastMem::jumps`]), a backend keeps a small
+//! direct-mapped table of the blocks the chain has stepped to, and a
+//! block's exit reaches a leaf that asks the host one question
+//! ([`FastMem::jump_key`]) and probes it; a hit enters the successor with no
+//! step. What keeps that the same run is divided three ways — the host
+//! answers for everything a step would have asked of it or of the
+//! frontend, the chain for the block cache ([`Chain::take_stale`]) and its
+//! own budget, the engine for its code — and `jit::jump`'s module docs are
+//! the argument. [`Dispatcher::jumped`] counts them; every one is also a
+//! linked block in [`DispatchStats`].
+//!
 //! # Why self-modifying code is reported rather than intercepted
 //!
 //! A guest store goes through [`IrHost::store`](rsemu_ir::IrHost::store),
@@ -573,6 +597,12 @@ pub struct Chain<'a, F: ?Sized, H: ?Sized> {
     /// The block the last [`Step::Go`] named, as the cache held it when that
     /// step returned. See [`Chain::entered`].
     entered: *const Block,
+    /// Whether a step removed a block from the cache since
+    /// [`Chain::take_stale`] last asked.
+    stale: bool,
+    /// Blocks entered through a backend's jump table
+    /// ([`Dispatcher::jumped`]).
+    jumps: &'a mut u64,
     _host: PhantomData<*mut H>,
 }
 
@@ -668,6 +698,39 @@ where
             .saturating_add(usize::try_from(insns).unwrap_or(usize::MAX));
     }
 
+    /// Count `blocks` entered through a backend's jump table since the last
+    /// [`Chain::step`], the last of them `id`, which is the block now
+    /// running; the blocks left that way retired `insns` guest instructions
+    /// between them. Each is counted as the step it stood in for would have
+    /// counted it: a block reached by a link.
+    ///
+    /// The backend calls this ahead of the next [`Chain::step`], which has
+    /// to know which block it is closing.
+    #[inline]
+    pub fn jumped(&mut self, blocks: u64, insns: u64, id: BlockId) {
+        *self.jumps += blocks;
+        self.stats.blocks += blocks;
+        self.stats.chained += blocks;
+        self.stats.compiled += blocks;
+        self.stats.linked += blocks;
+        self.blocks = self
+            .blocks
+            .saturating_add(usize::try_from(blocks).unwrap_or(usize::MAX));
+        self.insns = self
+            .insns
+            .saturating_add(usize::try_from(insns).unwrap_or(usize::MAX));
+        self.id = id;
+    }
+
+    /// Whether a [`Chain::step`] has removed blocks from the cache since
+    /// this was last asked — a guest store into translated code, or an
+    /// epoch that moved. A backend that remembers blocks by address
+    /// forgets them when this says so.
+    #[inline]
+    pub fn take_stale(&mut self) -> bool {
+        ::core::mem::take(&mut self.stale)
+    }
+
     /// The block the last [`Step::Go`] named, where the cache holds it.
     ///
     /// [`Chain::block`] with the visit to the slot already made:
@@ -733,6 +796,7 @@ where
             Some(self.id)
         } else {
             self.stats.smc += hit as u64;
+            self.stale = true;
             self.cache.block(self.id).is_some().then_some(self.id)
         };
 
@@ -753,6 +817,7 @@ where
         }
         if self.cache.sync(self.front.epoch()) {
             self.stats.resyncs += 1;
+            self.stale = true;
             from = None;
         }
         match self.front.enter(pc, host) {
@@ -877,6 +942,10 @@ pub struct Dispatcher {
     wasm: Option<crate::wasm::Engine>,
     exit: Option<ExitFlag>,
     stats: DispatchStats,
+    /// Blocks entered through a backend's jump table. Beside
+    /// [`DispatchStats`] rather than in it: every one of them is counted
+    /// there too, as the linked block it is.
+    jumps: u64,
 }
 
 impl Dispatcher {
@@ -905,6 +974,7 @@ impl Dispatcher {
             wasm: None,
             exit: None,
             stats: DispatchStats::default(),
+            jumps: 0,
         }
     }
 
@@ -1016,6 +1086,16 @@ impl Dispatcher {
     #[must_use]
     pub fn stats(&self) -> DispatchStats {
         self.stats
+    }
+
+    /// Of [`DispatchStats::linked`], the blocks entered with no
+    /// [`Chain::step`](https://docs.rs/rsemu-jit/latest/rsemu_jit/struct.Chain.html)
+    /// at all: a backend's jump table, for a host that answers
+    /// [`FastMem::jumps`].
+    #[inline]
+    #[must_use]
+    pub fn jumped(&self) -> u64 {
+        self.jumps
     }
 
     /// The cache's own statistics.
@@ -1292,6 +1372,7 @@ impl Dispatcher {
                 backend,
                 stats,
                 exit,
+                jumps,
                 ..
             } = self;
             if let Some(engine) = backend.as_mut() {
@@ -1375,6 +1456,8 @@ impl Dispatcher {
                         stopped: None,
                         err: None,
                         entered: ::core::ptr::null(),
+                        stale: false,
+                        jumps,
                         _host: PhantomData,
                     };
                     if let Some(outcome) = engine.run_chained(id, code, host, &mut chain) {

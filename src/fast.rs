@@ -350,4 +350,78 @@ pub trait FastMem {
     fn link_room(&mut self) -> u64 {
         0
     }
+
+    /// Whether a chain may enter a block it has **already entered** without
+    /// the step a boundary owes — the jump table — and so whether a backend
+    /// asks [`FastMem::jump_key`] at all. Asked once, when generated code is
+    /// entered; `false`, the default, is every boundary stepped as before.
+    ///
+    /// What it is for is an exit whose target is a run-time value: a return,
+    /// a call through a register, a switch. A patched exit serves two
+    /// successors and such an exit has many, so every one of them was a
+    /// step — the drain, the tick allowance, the epoch,
+    /// [`Frontend::enter`](crate::Frontend::enter), the key and a hash
+    /// lookup — to be told to go where the chain went last time.
+    fn jumps(&self) -> bool {
+        false
+    }
+
+    /// At a block boundary inside a chain, with the guest's state published
+    /// and `pc` where it is going: the **jump key** under which this
+    /// boundary may be crossed without a step, or `None` for the step.
+    ///
+    /// `Some(key)` is a promise about the step that is then *not* made
+    /// wherever the chain has already stepped to `pc` under the same key
+    /// since it was entered. Everything in it is the host's to know, which
+    /// is why the host is asked at every boundary rather than once:
+    ///
+    /// * **nothing is pending.** [`StoreLog::drain_dirty`](crate::StoreLog)
+    ///   would hand over no page of translated code,
+    ///   [`IrHost::spent`](rsemu_ir::IrHost::spent) is `false`, and
+    ///   [`Frontend::epoch`](crate::Frontend::epoch) is what it was at that
+    ///   step. An interrupt line, a tick allowance and a stop request are
+    ///   all `spent`'s, so a host that samples them here leaves a chain at
+    ///   exactly the boundaries it left it at before;
+    /// * **the entry work is done.**
+    ///   [`Frontend::enter`](crate::Frontend::enter) would answer
+    ///   [`Entry::Ready`](crate::Entry::Ready) having charged nothing,
+    ///   and whatever else it leaves behind for the block is what
+    ///   [`FastMem::jump_taken`] restores from the note taken at that step;
+    /// * **the key names the block.**
+    ///   [`Frontend::key`](crate::Frontend::key) would be what it was at
+    ///   that step. So every piece of guest state the frontend keys a block
+    ///   on beside its PC — an instruction-set bit, a privilege level, a
+    ///   translation regime — is in the jump key or is a reason to answer
+    ///   `None`, and so is whatever separates one validation of the guest's
+    ///   code from the next: a host that checks a block's source bytes when
+    ///   it enters one changes its key whenever that check has to be made
+    ///   again.
+    ///
+    /// The backend answers for the rest: a table lives for one entry into
+    /// generated code, is forgotten whole when a step invalidates a block
+    /// or sees the epoch move, and is not consulted by a chain that has an
+    /// exit flag or no block budget left.
+    ///
+    /// The memory plans are taken again at a jump
+    /// ([`FastMem::mem_plans`]), exactly as at a step.
+    fn jump_key(&mut self, pc: u64) -> Option<u64> {
+        let _ = pc;
+        None
+    }
+
+    /// What [`FastMem::jump_taken`] is to be handed when the block the
+    /// chain has just stepped to is next entered by a jump. Asked after
+    /// [`Frontend::enter`](crate::Frontend::enter) answered for that block,
+    /// and only when the boundary was one [`FastMem::jump_key`] answered.
+    fn jump_note(&mut self) -> u64 {
+        0
+    }
+
+    /// A jump is being taken to a block whose step left `note`
+    /// ([`FastMem::jump_note`]): do what
+    /// [`Frontend::enter`](crate::Frontend::enter) would have left behind
+    /// in this host for it.
+    fn jump_taken(&mut self, note: u64) {
+        let _ = note;
+    }
 }

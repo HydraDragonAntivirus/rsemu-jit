@@ -1506,3 +1506,436 @@ fn a_key_change_is_a_different_translation_at_the_same_pc() {
     assert_eq!(d.cache_stats().stale_links, 0);
     d.cache().check().expect("consistent");
 }
+
+/// The jump table: a chain entering blocks it has already stepped to,
+/// without the step.
+///
+/// Every test here runs one guest twice against the same host type — once
+/// answering [`FastMem::jumps`] and once not — and requires the two runs to
+/// be the same run: where it stopped and why, what retired, every boundary
+/// the host was told of in order, every tick. That is the claim. The second
+/// thing each asserts is that the table was really used, since a run in
+/// which nothing jumped agrees with itself for free.
+#[cfg(any(
+    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
+))]
+mod jumping {
+    use super::*;
+
+    /// The slot [`Modal`] keys its blocks on.
+    const MODE: RegSlot = RegSlot(1);
+    /// The slot [`Aimed`]'s first block takes the address it stores to from.
+    const AIM: RegSlot = RegSlot(2);
+
+    /// A host that jumps where the contract lets it, and says what it saw.
+    #[derive(Default)]
+    struct Jumper {
+        inner: Host,
+        jumping: bool,
+        /// Every boundary announced, in order.
+        trace: Vec<u64>,
+        /// Flip [`MODE`] every this many charges, or never.
+        flip: Option<u64>,
+        /// Values for [`AIM`], each at the charge it is set at.
+        aims: Vec<(u64, u64)>,
+        charges: u64,
+        taken: u64,
+        /// Jumps whose note was not the one left for that block.
+        wrong: u64,
+    }
+
+    impl IrHost for Jumper {
+        fn read_slot(&mut self, slot: RegSlot) -> u128 {
+            self.inner.read_slot(slot)
+        }
+        fn write_slot(&mut self, slot: RegSlot, value: u128) {
+            self.inner.write_slot(slot, value);
+        }
+        fn load(&mut self, mem: &MemOp, addr: u64) -> MemResult<u64> {
+            self.inner.load(mem, addr)
+        }
+        fn store(&mut self, mem: &MemOp, addr: u64, value: u64) -> MemResult {
+            self.inner.store(mem, addr, value)
+        }
+        fn charge(&mut self, ticks: u64) {
+            self.inner.charge(ticks);
+            self.charges += 1;
+            if self.flip.is_some_and(|n| self.charges.is_multiple_of(n)) {
+                self.inner.slots[MODE.0 as usize] ^= 1;
+            }
+            for &(at, value) in &self.aims {
+                if at == self.charges {
+                    self.inner.slots[AIM.0 as usize] = value;
+                }
+            }
+        }
+        fn insn_start(&mut self, mark: &InsnStart) {
+            self.trace.push(mark.pc);
+        }
+        fn spent(&self) -> bool {
+            self.inner.spent()
+        }
+    }
+
+    impl StoreLog for Jumper {
+        fn drain_dirty(&mut self, sink: &mut dyn FnMut(u64)) {
+            self.inner.drain_dirty(sink);
+        }
+    }
+
+    impl FastMem for Jumper {
+        fn jumps(&self) -> bool {
+            self.jumping
+        }
+        fn jump_key(&mut self, _pc: u64) -> Option<u64> {
+            // Everything a step would have stopped for or acted on, and
+            // everything the frontend keys a block on.
+            if self.inner.spent() || !self.inner.dirty.is_empty() {
+                return None;
+            }
+            Some(self.inner.slots[MODE.0 as usize])
+        }
+        fn jump_note(&mut self) -> u64 {
+            self.inner.slots[PC.0 as usize]
+        }
+        fn jump_taken(&mut self, note: u64) {
+            self.taken += 1;
+            if note != self.inner.slots[PC.0 as usize] {
+                self.wrong += 1;
+            }
+        }
+    }
+
+    /// A ring whose blocks depend on a slot of the host: under mode zero a
+    /// block goes on by `step`, under mode one by twice that.
+    struct Modal {
+        step: u64,
+        limit: u64,
+        key: u64,
+        entered: usize,
+    }
+
+    impl Frontend<Jumper> for Modal {
+        fn epoch(&mut self) -> Epoch {
+            Epoch::default()
+        }
+        fn enter(&mut self, _pc: u64, host: &mut Jumper) -> Result<Entry> {
+            self.entered += 1;
+            self.key = host.inner.slots[MODE.0 as usize];
+            Ok(Entry::Ready)
+        }
+        fn key(&mut self) -> u64 {
+            self.key
+        }
+        fn pc_slot(&self) -> RegSlot {
+            PC
+        }
+        fn translate(&mut self, pc: u64) -> Result<Translation> {
+            let by = self.step << self.key;
+            let next = if pc + by >= self.limit {
+                0x1000
+            } else {
+                pc + by
+            };
+            Ok(Translation {
+                block: computed(pc, next, 0xdead_0000 | pc),
+                page: pc & !PAGE_MASK,
+                insns: 1,
+            })
+        }
+    }
+
+    fn compiled() -> Dispatcher {
+        Dispatcher::with_cache(BlockCache::with_capacity(64))
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer"))
+    }
+
+    /// Run `budgets` in turn from 0x1000, each from where the last stopped,
+    /// with and without the table, and hand back both.
+    fn both<F: Frontend<Jumper>>(
+        mut front: impl FnMut() -> F,
+        host: impl Fn() -> Jumper,
+        exit: Option<&ExitFlag>,
+        budgets: &[usize],
+    ) -> [(Vec<Run>, Jumper, Dispatcher); 2] {
+        [false, true].map(|jumping| {
+            let mut d = compiled();
+            if let Some(flag) = exit {
+                d = d.with_exit_flag(flag.clone());
+            }
+            let mut f = front();
+            let mut h = host();
+            h.jumping = jumping;
+            let mut pc = 0x1000;
+            let mut runs = Vec::new();
+            for &budget in budgets {
+                let run = d.run(&mut f, &mut h, pc, budget).expect("runs");
+                pc = run.pc;
+                runs.push(run);
+            }
+            (runs, h, d)
+        })
+    }
+
+    fn same(a: &(Vec<Run>, Jumper, Dispatcher), b: &(Vec<Run>, Jumper, Dispatcher)) {
+        assert_eq!(a.0, b.0, "the runs");
+        assert_eq!(a.1.inner.slots, b.1.inner.slots, "the guest's state");
+        assert_eq!(a.1.inner.ticks, b.1.inner.ticks, "the ticks");
+        assert_eq!(a.1.trace, b.1.trace, "every boundary, in order");
+        assert_eq!(a.2.stats().blocks, b.2.stats().blocks);
+        assert_eq!(a.2.stats().translated, b.2.stats().translated);
+        assert_eq!(a.2.stats().compiled, b.2.stats().compiled);
+        assert_eq!(a.2.stats().smc, b.2.stats().smc);
+        assert_eq!(a.1.wrong, 0);
+        assert_eq!(b.1.wrong, 0);
+        assert_eq!(a.2.jumped(), 0, "a host that does not jump never does");
+        assert_eq!(a.1.taken, 0);
+        assert_eq!(b.1.taken, b.2.jumped(), "the host hears of every jump");
+        b.2.cache().check().expect("consistent");
+    }
+
+    fn ring() -> Computed {
+        Computed {
+            step: 4,
+            limit: 0x1020,
+        }
+    }
+
+    #[test]
+    fn a_computed_exit_reaches_a_block_the_chain_has_entered_without_a_step() {
+        let [plain, jumped] = both(ring, Jumper::default, None, &[16, 64]);
+        same(&plain, &jumped);
+        assert_eq!(jumped.0[1].blocks, 64);
+        assert_eq!(jumped.0[1].stop, Stop::Budget);
+        // The second run: one block entered by the dispatcher, each of the
+        // eight in the ring stepped to once, and every boundary after that
+        // crossed by the table.
+        assert_eq!(jumped.2.jumped(), 64 - 1 - 8);
+    }
+
+    #[test]
+    fn the_block_budget_ends_a_chain_of_jumps_where_it_ends_a_chain_of_steps() {
+        for budget in [2, 9, 10, 11, 23] {
+            let [plain, jumped] = both(ring, Jumper::default, None, &[16, budget, budget]);
+            same(&plain, &jumped);
+            assert_eq!(jumped.0[2].blocks, budget);
+            assert_eq!(jumped.0[2].stop, Stop::Budget);
+        }
+        let [_, jumped] = both(ring, Jumper::default, None, &[16, 23]);
+        assert!(jumped.2.jumped() > 0, "nothing jumped");
+    }
+
+    #[test]
+    fn a_spent_allowance_is_found_at_the_boundary_a_step_would_have_found_it_at() {
+        let host = || Jumper {
+            inner: Host::within(41),
+            ..Jumper::default()
+        };
+        let [plain, jumped] = both(ring, host, None, &[16, 64]);
+        same(&plain, &jumped);
+        assert_eq!(jumped.0[1].stop, Stop::Spent);
+        assert!(jumped.2.jumped() > 0, "nothing jumped");
+    }
+
+    #[test]
+    fn a_chain_with_an_exit_flag_never_jumps() {
+        let flag = ExitFlag::default();
+        let [plain, jumped] = both(ring, Jumper::default, Some(&flag), &[16, 64]);
+        same(&plain, &jumped);
+        assert_eq!(jumped.2.jumped(), 0);
+    }
+
+    #[test]
+    fn the_same_pc_under_another_key_is_another_block() {
+        // The mode flips every five charges, so every PC of the ring is
+        // reached under both, and a table keyed on the PC alone would go
+        // on by the wrong stride.
+        let front = || Modal {
+            step: 4,
+            limit: 0x1040,
+            key: 0,
+            entered: 0,
+        };
+        let host = || Jumper {
+            flip: Some(5),
+            ..Jumper::default()
+        };
+        let [plain, jumped] = both(front, host, None, &[64, 200]);
+        same(&plain, &jumped);
+        assert!(jumped.2.jumped() > 0, "nothing jumped");
+    }
+
+    #[test]
+    fn a_store_into_translated_code_empties_the_table() {
+        // `Writer`'s first block writes into its second's page each time
+        // round, so the second is lifted again on every pass, with or
+        // without a table: a jump taken on the strength of an entry from
+        // before the store would run the block the store killed.
+        let [plain, jumped] = both(
+            || Writer { translated: 0 },
+            Jumper::default,
+            None,
+            &[12, 12],
+        );
+        same(&plain, &jumped);
+        assert!(jumped.2.stats().smc > 0);
+    }
+
+    /// A ring of four blocks a page apart, the first of which stores to
+    /// wherever [`AIM`] points.
+    struct Aimed;
+
+    impl Frontend<Jumper> for Aimed {
+        fn epoch(&mut self) -> Epoch {
+            Epoch::default()
+        }
+        fn key(&mut self) -> u64 {
+            0
+        }
+        fn pc_slot(&self) -> RegSlot {
+            PC
+        }
+        fn translate(&mut self, pc: u64) -> Result<Translation> {
+            let next = if pc == 0x4000 { 0x1000 } else { pc + 0x1000 };
+            if pc != 0x1000 {
+                return Ok(Translation {
+                    block: computed(pc, next, 0xdead_0000 | pc),
+                    page: pc & !PAGE_MASK,
+                    insns: 1,
+                });
+            }
+            let mut b = BlockBuilder::new(pc, 0);
+            b.insn_start(InsnStart {
+                pc,
+                next_pc: next,
+                ticks: 0,
+                live: Vec::new(),
+            });
+            b.charge(1);
+            let addr = b.get_slot(Type::I64, AIM);
+            let value = b.imm(Type::I64, Const::Int(0));
+            b.store(
+                Type::I64,
+                addr,
+                value,
+                MemOp::store(rsemu_core::value::Width::U8),
+            );
+            let t = b.imm(Type::I64, Const::Int(u128::from(next)));
+            b.insn_start(InsnStart {
+                pc: next,
+                next_pc: next,
+                ticks: 1,
+                live: vec![(PC, t)],
+            });
+            b.exit_tb();
+            Ok(Translation {
+                block: b.finish(),
+                page: pc & !PAGE_MASK,
+                insns: 1,
+            })
+        }
+    }
+
+    #[test]
+    fn a_block_a_store_removed_is_not_jumped_to_on_an_older_entry() {
+        // The table is warm for all four blocks when the first one stores
+        // into the third's page, once. The step at that boundary drains the
+        // store and goes on to the second block, which is untouched; and at
+        // the second block's exit nothing is pending, so the host gives a
+        // key and the table is asked for the third. It must have forgotten
+        // it: the block is gone, and is lifted again.
+        let host = || {
+            let mut h = Jumper {
+                aims: vec![(41, 0x3008), (45, 0x9000)],
+                ..Jumper::default()
+            };
+            h.inner.slots[AIM.0 as usize] = 0x9000;
+            h
+        };
+        let [plain, jumped] = both(|| Aimed, host, None, &[16, 100]);
+        same(&plain, &jumped);
+        assert_eq!(jumped.2.stats().smc, 1, "the store hit translated code");
+        assert_eq!(jumped.2.stats().translated, 5, "and it was lifted again");
+        assert!(jumped.2.jumped() > 0, "nothing jumped");
+    }
+
+    #[test]
+    fn a_fault_after_a_jump_is_reported_against_the_block_jumped_to() {
+        // A ring one of whose blocks loads from nowhere: the run ends in
+        // that block's fault, with the blocks ahead of it counted, whether
+        // it was stepped to or jumped to.
+        struct Faulty(Computed, u64);
+        impl Frontend<Jumper> for Faulty {
+            fn epoch(&mut self) -> Epoch {
+                Epoch::default()
+            }
+            fn enter(&mut self, _pc: u64, host: &mut Jumper) -> Result<Entry> {
+                self.1 = host.inner.slots[MODE.0 as usize];
+                Ok(Entry::Ready)
+            }
+            fn key(&mut self) -> u64 {
+                self.1
+            }
+            fn pc_slot(&self) -> RegSlot {
+                PC
+            }
+            fn translate(&mut self, pc: u64) -> Result<Translation> {
+                if pc != 0x101c || self.1 == 0 {
+                    return Frontend::<Jumper>::translate(&mut self.0, pc);
+                }
+                // Under mode one the ring's last block is another block:
+                // one whose second instruction loads from nowhere.
+                let mut b = BlockBuilder::new(pc, 1);
+                b.insn_start(InsnStart {
+                    pc,
+                    next_pc: pc + 2,
+                    ticks: 0,
+                    live: Vec::new(),
+                });
+                b.charge(1);
+                b.insn_start(InsnStart {
+                    pc: pc + 2,
+                    next_pc: 0x1000,
+                    ticks: 1,
+                    live: Vec::new(),
+                });
+                b.charge(1);
+                let addr = b.imm(Type::I64, Const::Int(0x7000));
+                let _ = b.load(Type::I64, addr, MemOp::load(rsemu_core::value::Width::U8));
+                let t = b.imm(Type::I64, Const::Int(0x1000));
+                b.insn_start(InsnStart {
+                    pc: 0xdead_0000,
+                    next_pc: 0xdead_0000,
+                    ticks: 2,
+                    live: vec![(PC, t)],
+                });
+                b.exit_tb();
+                Ok(Translation {
+                    block: b.finish(),
+                    page: pc & !PAGE_MASK,
+                    insns: 2,
+                })
+            }
+        }
+        // The mode slot goes to one after thirty charges and stays: the
+        // key moves with it, so this is also a table that goes cold and
+        // warms again.
+        let host = || Jumper {
+            flip: Some(30),
+            ..Jumper::default()
+        };
+        let [plain, jumped] = both(|| Faulty(ring(), 0), host, None, &[16, 64]);
+        same(&plain, &jumped);
+        assert!(
+            matches!(jumped.0[1].stop, Stop::Fault(_)),
+            "{:?}",
+            jumped.0[1]
+        );
+        assert!(jumped.2.jumped() > 0, "nothing jumped");
+    }
+}

@@ -160,6 +160,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod cache;
 mod dispatch;
 mod fast;
+#[cfg(any(
+    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
+))]
+mod jump;
 mod tlb;
 
 #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
