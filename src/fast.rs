@@ -122,6 +122,66 @@ pub struct SlotStorePlan {
     pub len: usize,
 }
 
+/// A host's tick counter, as a backend may advance it in place.
+///
+/// What [`FastMem::tick_plan`] answers: the two cells a flush of deferred
+/// bookkeeping reads and the one it writes.
+#[derive(Debug, Clone, Copy)]
+pub struct TickPlan {
+    /// The ticks charged so far, **with write provenance**.
+    pub used: *mut u64,
+    /// The count [`TickPlan::used`] may not reach: the host's
+    /// [`IrHost::headroom`](rsemu_ir::IrHost::headroom) is this less that,
+    /// or zero where that is the greater.
+    pub limit: *const u64,
+}
+
+/// Where a [`TickPlan`]'s cells are, relative to the host that published
+/// them — what generated code is compiled against, since the host itself is
+/// a different address each run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickCells {
+    used: i32,
+    limit: i32,
+}
+
+impl TickCells {
+    /// The byte offset of [`TickPlan::used`] from the host.
+    #[inline]
+    #[must_use]
+    pub fn used(&self) -> i32 {
+        self.used
+    }
+
+    /// The byte offset of [`TickPlan::limit`] from the host.
+    #[inline]
+    #[must_use]
+    pub fn limit(&self) -> i32 {
+        self.limit
+    }
+}
+
+impl TickPlan {
+    /// This plan's cells as offsets from `host`, the host that published
+    /// it — or `None` where one is not eight bytes inside it, which a
+    /// `u64` field of the host always is.
+    #[must_use]
+    pub fn cells<H: ?Sized>(&self, host: &H) -> Option<TickCells> {
+        let base = ::core::ptr::from_ref(host).cast::<u8>() as usize;
+        // Inside the host, all eight bytes of it: generated code writes
+        // through the offset, so it is checked rather than believed.
+        let last = ::core::mem::size_of_val(host).checked_sub(8)?;
+        let offset = |cell: usize| {
+            let at = cell.checked_sub(base).filter(|&at| at <= last)?;
+            i32::try_from(at).ok()
+        };
+        Some(TickCells {
+            used: offset(self.used as usize)?,
+            limit: offset(self.limit as usize)?,
+        })
+    }
+}
+
 /// A host whose accesses a backend may serve without calling it.
 ///
 /// Every method is defaulted to *no*, which is always correct — and the
@@ -423,5 +483,41 @@ pub trait FastMem {
     /// in this host for it.
     fn jump_taken(&mut self, note: u64) {
         let _ = note;
+    }
+
+    /// Where this host counts its ticks, if a backend may hand it a
+    /// stretch of bookkeeping by adding to the count itself.
+    ///
+    /// What it is for is the flush. Generated code defers a region's
+    /// charges and boundaries to one call, and for a host that answers
+    /// [`IrHost::headroom`](rsemu_ir::IrHost::headroom) that call is, almost
+    /// always, a compare of the headroom with what the region needs and one
+    /// [`IrHost::stretch`](rsemu_ir::IrHost::stretch) — fifty-odd host
+    /// instructions around an addition, at every access and every exit. A
+    /// backend handed these cells makes the compare and the addition in the
+    /// block's own code, and calls only where the headroom falls short.
+    ///
+    /// Returning `Some` is a promise about those two methods, for every
+    /// call a run could make:
+    ///
+    /// * `headroom()` is `Some` of [`TickPlan::limit`]'s cell less
+    ///   [`TickPlan::used`]'s, saturating at zero;
+    /// * `stretch(s)` adds `s.before + s.after` to [`TickPlan::used`]'s
+    ///   cell, wrapping, and does **nothing else** — no boundary recorded,
+    ///   no call counted, nothing a later answer depends on. A host for
+    ///   which a stretch is more than the count moving cannot tell a
+    ///   backend that skipped the call from one that made it, and that
+    ///   indistinguishability is what is being promised.
+    ///
+    /// A host that stops a block for something its tick count does not
+    /// show — a stop it raised itself inside a store, say — lowers the
+    /// limit cell when it does, as its `headroom` already had to.
+    ///
+    /// Both cells are `u64`s that stay where they are, relative to the
+    /// host, for as long as code compiled against them may run: fields of
+    /// the host, in practice. A backend declines to run such code against a
+    /// host whose cells are anywhere else.
+    fn tick_plan(&mut self) -> Option<TickPlan> {
+        None
     }
 }

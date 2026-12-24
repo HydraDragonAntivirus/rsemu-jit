@@ -491,6 +491,13 @@ impl Engine {
         let _ = defer;
     }
 
+    /// What the x86-64 backend's `Engine::set_ticks` sets. This backend
+    /// makes every flush through the call, which is right for any host;
+    /// one that published its tick cells loses only the saving.
+    pub fn set_ticks(&mut self, cells: Option<crate::TickCells>) {
+        let _ = cells;
+    }
+
     /// Fill the temporary frame with `value`, for a differential that needs to
     /// know what a run does *not* depend on.
     #[cfg(test)]

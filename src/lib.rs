@@ -265,7 +265,7 @@ pub use dispatch::{Chain, Step};
 pub use dispatch::{
     DirtyPages, DispatchStats, Dispatcher, Entry, Frontend, Run, Stop, StoreLog, Translation,
 };
-pub use fast::{FastMem, MemPlan, SlotPlan, SlotStorePlan};
+pub use fast::{FastMem, MemPlan, SlotPlan, SlotStorePlan, TickCells, TickPlan};
 pub use tlb::{
     Context, DEFAULT_ENTRIES, Epoch, FastSet, PAGE_MASK, PAGE_SIZE, STAMP_BITS, Tlb, TlbStats,
     executable_run,

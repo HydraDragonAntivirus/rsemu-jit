@@ -26,7 +26,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{Context, FastMem, MemPlan, SlotPlan, SlotStorePlan, Tlb};
+use crate::{Context, FastMem, MemPlan, SlotPlan, SlotStorePlan, TickPlan, Tlb};
 use rsemu_core::error::BusError;
 use rsemu_core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region, UnassignedPolicy};
 use rsemu_core::value::Width;
@@ -139,6 +139,18 @@ struct Scratch {
     /// stopped being calls, and the mirror — which both kinds of write reach
     /// — is what such a run is compared on.
     stored: bool,
+    /// Whether this host publishes its tick count
+    /// ([`FastMem::tick_plan`]), and so is one for which a stretch is the
+    /// count moving and nothing else: with this set it records no boundary
+    /// and counts no call, which is the promise.
+    ticking: bool,
+    /// The count [`Scratch::ticks`] may not reach: the allowance, or all
+    /// the room there is. The cell [`FastMem::tick_plan`] publishes.
+    limit: u64,
+    /// Whether this host answers [`FastMem::defers_loads`].
+    deferring: bool,
+    /// What [`FastMem::fast_loads`] was last told.
+    fast_loaded: Option<u64>,
 }
 
 /// How many slots [`Scratch::mirror`] covers: more than any block in this file
@@ -204,6 +216,10 @@ impl Scratch {
             planned: false,
             reads: 0,
             stored: false,
+            ticking: false,
+            limit: u64::MAX,
+            deferring: false,
+            fast_loaded: None,
         }
     }
 
@@ -234,6 +250,7 @@ impl Scratch {
     fn within(inline: bool, ticks: u64) -> Scratch {
         Scratch {
             allowance: Some(ticks),
+            limit: ticks,
             ..Scratch::new(inline)
         }
     }
@@ -340,6 +357,9 @@ impl IrHost for Scratch {
         // `spent` exactly when this is zero, and lowered by a charge by
         // exactly the charge — the first of the three promises. A host with
         // no allowance is never spent, so it has all the room there is.
+        if self.ticking {
+            return Some(self.limit.saturating_sub(self.ticks));
+        }
         self.batched.then(|| match self.allowance {
             Some(a) => a.saturating_sub(self.ticks),
             None => u64::MAX,
@@ -350,6 +370,11 @@ impl IrHost for Scratch {
         // The default, spelled out so the call can be counted: a test that a
         // batched run agrees with an unbatched one says nothing unless
         // something was batched.
+        if self.ticking {
+            // All a stretch is, for a host that published its tick cells.
+            self.ticks = self.ticks.wrapping_add(stretch.before + stretch.after);
+            return;
+        }
         self.stretches += 1;
         if stretch.before != 0 {
             self.charge(stretch.before);
@@ -389,6 +414,21 @@ impl FastMem for Scratch {
         self.stored.then_some(SlotStorePlan {
             base: self.mirror.as_mut_ptr(),
             len: self.mirror.len(),
+        })
+    }
+
+    fn defers_loads(&self) -> bool {
+        self.deferring
+    }
+
+    fn fast_loads(&mut self, mask: u64) {
+        self.fast_loaded = Some(mask);
+    }
+
+    fn tick_plan(&mut self) -> Option<TickPlan> {
+        self.ticking.then_some(TickPlan {
+            used: &raw mut self.ticks,
+            limit: &raw const self.limit,
         })
     }
 
@@ -866,6 +906,24 @@ fn agree_under(block: &Block, inline: bool, regs: Regs, allowance: Option<u64>) 
         "code that stores a slot in place ran against a host with nowhere to store it\n{block}"
     );
 
+    // ---- nor on who made the flush ----------------------------------------
+    //
+    // A fourth compile, for a host that publishes its tick cells
+    // (`FastMem::tick_plan`): see `flushes_agree`. Once as the block was
+    // compiled above and once with its loads deferred, which is where a
+    // flush may find its range already part replayed.
+    let flushed = flushes_agree(block, regs, &scratch, inline, false);
+    flushes_agree(block, regs, &scratch, inline, true);
+    // And against the interpreter, on what both engines charge.
+    assert_eq!(
+        oracle_host.ticks, flushed.ticks,
+        "a flush in place charged what the interpreter did not\n{block}"
+    );
+    assert_eq!(
+        oracle_host.slots, flushed.slots,
+        "guest state differs from the interpreter's with the flush in place\n{block}"
+    );
+
     for (t, was) in kept.iter().enumerate() {
         let temp = Temp(t as u32);
         match (was, engine.temp_value(temp)) {
@@ -885,6 +943,132 @@ fn agree_under(block: &Block, inline: bool, regs: Regs, allowance: Option<u64>) 
         }
     }
     true
+}
+
+/// `block` compiled twice for a host that publishes its tick cells
+/// ([`FastMem::tick_plan`]) — once making every flush through the call and
+/// once making it in its own code — and run against two such hosts, which
+/// must then be the same host: the outcome and its boundary, the ticks, the
+/// slots and the order they were published in, every call the host did
+/// hear of, memory, and what the engine reports of the run.
+///
+/// Every flush range with a summary is replayed by the block's own code
+/// where the host has the headroom, and by the call where it has not, so
+/// the log agreeing is the two making that choice alike at every flush. The
+/// boundaries of a range taken whole such a host gave up being told of,
+/// which is what its promise is.
+///
+/// With `defer`, both compiles defer their inlined loads' bookkeeping
+/// ([`FastMem::defers_loads`]): a load that misses then replays part of its
+/// region ahead of the flush, and the flush must start where that stopped.
+///
+/// Returns the host the flush in place ran against.
+fn flushes_agree(
+    block: &Block,
+    regs: Regs,
+    scratch: &dyn Fn(bool) -> Scratch,
+    inline: bool,
+    defer: bool,
+) -> Scratch {
+    let ticking = || Scratch {
+        planned: true,
+        ticking: true,
+        deferring: defer,
+        ..scratch(inline)
+    };
+    let engine = |cells| {
+        let mut engine = Engine::with_capacity(1 << 18).expect("a code buffer");
+        engine.set_regs(regs);
+        engine.set_slots(Slots::InPlace);
+        engine.set_defer_loads(defer);
+        engine.set_ticks(cells);
+        let code = engine.compile(block).expect("the block compiled before");
+        engine.seed_frame(POISON, block.temp_count());
+        (engine, code)
+    };
+    let mut called = ticking();
+    let (mut by_call, code) = engine(None);
+    let want = by_call
+        .run(block, code, &mut called)
+        .expect("the code was compiled in this generation");
+
+    let mut flushed = ticking();
+    let cells = flushed
+        .tick_plan()
+        .and_then(|p| p.cells(&flushed))
+        .expect("the cells are fields of the host");
+    let (mut in_code, code) = engine(Some(cells));
+    let got = in_code
+        .run(block, code, &mut flushed)
+        .expect("the code was compiled in this generation");
+    match (&want, &got) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "the outcome moved with flushing in place\n{block}"),
+        (Err(a), Err(b)) => assert_eq!(
+            alloc::format!("{a}"),
+            alloc::format!("{b}"),
+            "the error moved with flushing in place\n{block}"
+        ),
+        _ => panic!("flushing in place decided whether the block failed\n{block}"),
+    }
+    assert_eq!(
+        called.slots, flushed.slots,
+        "guest state moved with flushing in place\n{block}"
+    );
+    assert_eq!(
+        called.ticks, flushed.ticks,
+        "the ticks moved with flushing in place\n{block}"
+    );
+    assert_eq!(
+        called.log, flushed.log,
+        "the host was asked to do different things with the flush in place\n{block}"
+    );
+    assert_eq!(
+        called.bytes(),
+        flushed.bytes(),
+        "guest memory moved with flushing in place\n{block}"
+    );
+    assert_eq!(
+        called.inlined_stores, flushed.inlined_stores,
+        "the inlined stores moved with flushing in place\n{block}"
+    );
+    assert_eq!(
+        called.fast_loaded, flushed.fast_loaded,
+        "the loads a fault found served moved with flushing in place\n{block}"
+    );
+    assert_eq!(
+        (by_call.ticks(), by_call.boundaries(), by_call.mark()),
+        (in_code.ticks(), in_code.boundaries(), in_code.mark()),
+        "the charged column, the retired count or the boundary moved with flushing in place\n{block}"
+    );
+    // Code that advances a host's count is not entered against a host that
+    // published no cells.
+    let ticks_in_place = super::compile::compile_ticking(
+        block,
+        regs,
+        Slots::InPlace,
+        Exits::Published,
+        false,
+        defer,
+        Some(cells),
+    )
+    .expect("compiles")
+    .ticks_in_place();
+    assert!(
+        ticks_in_place.is_none()
+            || in_code
+                .run(
+                    block,
+                    code,
+                    &mut Scratch {
+                        planned: true,
+                        deferring: defer,
+                        ..scratch(inline)
+                    }
+                )
+                .is_none(),
+        "code that counts a host's ticks ran against a host with no cells\n{block}"
+    );
+    flushed
 }
 
 /// Whether compiling `block` under [`Slots::InPlace`] reads any slot in place.
@@ -3949,4 +4133,81 @@ fn every_divide_agrees_with_the_interpreter_at_its_edges() {
         }
     }
     assert!(blocks > 600, "{blocks} blocks");
+}
+
+#[test]
+fn a_flush_in_place_is_made_without_the_call_and_falls_back_to_it() {
+    // Non-vacuity for the fourth compile in `agree_under`: with the host's
+    // tick cells, a block of nothing but bookkeeping makes no call at all
+    // on its way to the exit while the allowance has room — the host is
+    // told nothing, and its count has moved anyway — and with the allowance
+    // short the same code leaves at the boundary the interpreter leaves at.
+    let block = charged(6, 3);
+    let mut host = Scratch {
+        ticking: true,
+        ..Scratch::new(false)
+    };
+    let cells = host
+        .tick_plan()
+        .and_then(|p| p.cells(&host))
+        .expect("the cells are fields of the host");
+    let mut engine = Engine::with_capacity(1 << 16).expect("a code buffer");
+    engine.set_ticks(Some(cells));
+    let code = engine.compile(&block).expect("compiles");
+    assert_eq!(
+        super::compile::compile_ticking(
+            &block,
+            Regs::default(),
+            Slots::Called,
+            Exits::Published,
+            false,
+            false,
+            Some(cells)
+        )
+        .expect("compiles")
+        .ticks_in_place(),
+        Some(cells)
+    );
+
+    let mut oracle = Scratch::new(false);
+    let want = Interp::new().run(&block, &mut oracle);
+    let got = engine.run(&block, code, &mut host).expect("live code");
+    assert_eq!(alloc::format!("{want:?}"), alloc::format!("{got:?}"));
+    assert_eq!(host.ticks, oracle.ticks);
+    assert!(host.ticks != 0, "the block charges something");
+    assert!(
+        !host
+            .log
+            .iter()
+            .any(|e| matches!(e, Event::Charge(_) | Event::Boundary(_))),
+        "the host was told of bookkeeping a flush in place had done: {:?}",
+        host.log
+    );
+
+    // Short of room part-way through: the call, and the interpreter's
+    // boundary.
+    for allowance in 0..=oracle.ticks {
+        let mut short = Scratch {
+            ticking: true,
+            ..Scratch::within(false, allowance)
+        };
+        let mut oracle = Scratch::within(false, allowance);
+        let mut interp = Interp::new();
+        let want = interp.run(&block, &mut oracle);
+        let got = engine.run(&block, code, &mut short).expect("live code");
+        assert_eq!(
+            alloc::format!("{want:?}"),
+            alloc::format!("{got:?}"),
+            "under an allowance of {allowance}"
+        );
+        assert_eq!(
+            short.ticks, oracle.ticks,
+            "under an allowance of {allowance}"
+        );
+        assert_eq!(interp.boundaries(), engine.boundaries());
+        assert_eq!(interp.mark(), engine.mark());
+    }
+
+    // A host whose cells are somewhere else is not run against this code.
+    assert!(engine.run(&block, code, &mut Scratch::new(false)).is_none());
 }

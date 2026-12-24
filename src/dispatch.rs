@@ -1414,6 +1414,11 @@ impl Dispatcher {
                         });
                         engine.set_links(host.links());
                         engine.set_defer_loads(host.defers_loads());
+                        // And where it counts its ticks, for a flush made in
+                        // the block's own code. Offsets from this host, which
+                        // is the one the block is about to run against.
+                        let cells = host.tick_plan().and_then(|p| p.cells(&*host));
+                        engine.set_ticks(cells);
                         match engine.compile(block) {
                             Ok(code) => Some(code),
                             // A refusal is not an error — the block is

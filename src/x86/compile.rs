@@ -187,6 +187,35 @@
 //! place in the instruction, and the run hands to the host
 //! ([`FastMem::fast_loads`](crate::FastMem::fast_loads)).
 //!
+//! ### A flush that does not leave
+//!
+//! What is left of the bookkeeping is the flush itself: a call at every
+//! access, every branch and its target, and every exit. For a host that
+//! answers [`IrHost::headroom`](rsemu_ir::IrHost::headroom) nearly all of
+//! them take the range whole — `flush_thunk` compares the headroom with the
+//! summary's `need`, writes seven context fields from the summary, and calls
+//! [`IrHost::stretch`](rsemu_ir::IrHost::stretch) — which is fifty-odd host
+//! instructions to add a constant to a counter. On a guest whose blocks are
+//! three instructions long with a conditional branch in most of them, that
+//! was an eighth of everything executed.
+//!
+//! A host for which a stretch *is* that addition can say where its counter
+//! is ([`FastMem::tick_plan`](crate::FastMem::tick_plan)), and the block
+//! then makes the whole-range path in its own code ([`compile_ticking`],
+//! `Compiler::flush_in_place`): the headroom compared, the count advanced,
+//! the same seven fields written, every value but the headroom an immediate
+//! since the summary is known here. A range with no summary is the call it
+//! was; a range with one whose host is short of room, or which a deferred
+//! load's miss has part replayed, branches to that same call out of line,
+//! and the thunk asks all of it again. So which ranges are taken whole, what
+//! a walked range tells the host and where a block leaves are decided where
+//! they always were, by the same comparisons on the same numbers.
+//!
+//! The cells are named by their offset from the host, which generated code
+//! already holds ([`off::HOST`]), so code compiled this way is run only
+//! against a host whose cells are at those offsets
+//! ([`Compiled::ticks_in_place`]; `rt::Engine` checks it at every entry).
+//!
 //! ### The flush answers, and generated code has to listen
 //!
 //! One thing has been added back, and it is per *region* rather than per guest
@@ -347,6 +376,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::PAGE_MASK;
+use crate::TickCells;
 use crate::tlb::FastSet;
 use rsemu_core::value::Width;
 use rsemu_ir::{
@@ -519,6 +549,9 @@ pub struct Compiled {
     /// One more than the highest slot any exit of this code stores for
     /// itself, or zero when none does. See [`Exits::Stored`].
     stored: u32,
+    /// The host tick cells some flush of this code advances for itself, if
+    /// any does. See [`Compiler::flush_in_place`].
+    ticks: Option<TickCells>,
 }
 
 impl Compiled {
@@ -530,6 +563,16 @@ impl Compiled {
     #[must_use]
     pub fn stores_slots(&self) -> u32 {
         self.stored
+    }
+
+    /// The host tick cells this code advances for itself
+    /// ([`FastMem::tick_plan`](crate::FastMem::tick_plan)), so it may only
+    /// be run against a host whose cells are those. `None` for code that
+    /// makes every flush through the call.
+    #[inline]
+    #[must_use]
+    pub fn ticks_in_place(&self) -> Option<TickCells> {
+        self.ticks
     }
 
     /// Whether this code reads a guest state slot out of the host's own
@@ -775,9 +818,30 @@ pub fn compile_deferring(
     links: bool,
     defer: bool,
 ) -> Result<Compiled, Refusal> {
+    compile_ticking(block, regs, slots, exits, links, defer, None)
+}
+
+/// [`compile_deferring`] for a host that published a
+/// [`FastMem::tick_plan`](crate::FastMem::tick_plan) or not: with
+/// `ticks`, a flush the host would be handed whole is made in the block's
+/// own code — see the module docs' "A flush that does not leave".
+///
+/// # Errors
+///
+/// As [`compile`].
+pub fn compile_ticking(
+    block: &Block,
+    regs: Regs,
+    slots: Slots,
+    exits: Exits,
+    links: bool,
+    defer: bool,
+    ticks: Option<TickCells>,
+) -> Result<Compiled, Refusal> {
     let mut compiler = Compiler::new(block, regs, slots, defer)?;
     compiler.exit_policy = exits;
     compiler.links = links;
+    compiler.ticks = ticks;
     compiler.run()
 }
 
@@ -1334,6 +1398,36 @@ struct Compiler<'a> {
     fall: Option<Fixup>,
     /// Each load's place among its guest instruction's loads, from zero.
     load_index: Vec<u8>,
+    /// The host's tick cells, where it published them: a flush is then made
+    /// in place ([`Compiler::flush_in_place`]).
+    ticks: Option<TickCells>,
+    /// Whether any flush was.
+    ticked: bool,
+    /// The calls the flushes made in place fall back to, emitted past the
+    /// block's last instruction.
+    stubs: Vec<Stub>,
+}
+
+/// The out-of-line half of a flush made in place: the branches that reach
+/// it, the range the call replays, and where it returns to.
+#[derive(Debug)]
+struct Stub {
+    from: Vec<Fixup>,
+    lo: u32,
+    hi: u32,
+    back: usize,
+}
+
+/// A flush range's summary, as [`Compiler::flush_in_place`] needs it: the
+/// [`Event::Head`] and the PC of the boundary it names.
+#[derive(Debug, Clone, Copy)]
+struct Whole {
+    need: u16,
+    before: u16,
+    after: u16,
+    count: u16,
+    last: i32,
+    pc: u64,
 }
 
 /// A direct self-link ([`Compiler::self_link`]): the `goto_tb` back to the
@@ -1503,6 +1597,9 @@ impl<'a> Compiler<'a> {
             link: None,
             fall: None,
             load_index,
+            ticks: None,
+            ticked: false,
+            stubs: Vec::new(),
         })
     }
 
@@ -1542,6 +1639,7 @@ impl<'a> Compiler<'a> {
         if let (Some(link), Some(fall)) = (link, self.fall.take()) {
             self.fall_pad(link, fall);
         }
+        self.flush_stubs();
         self.epilogue();
         for (fixup, target) in ::core::mem::take(&mut self.branches) {
             let at = self.starts[target];
@@ -1556,6 +1654,7 @@ impl<'a> Compiler<'a> {
             chain: self.chain,
             in_place: self.in_place.contains(&true),
             stored: self.stored,
+            ticks: self.ticks.filter(|_| self.ticked),
         })
     }
 
@@ -2180,6 +2279,136 @@ impl<'a> Compiler<'a> {
     /// See the module docs for why the range is exactly what ran, and
     /// [`rt`](super::rt)'s `flush_thunk` for what it does with it.
     fn flush(&mut self, lo: u32, hi: u32) {
+        if let Some(cells) = self.ticks
+            && let Some(whole) = self.whole(lo)
+        {
+            self.flush_in_place(cells, whole, lo, hi);
+            return;
+        }
+        self.flush_called(lo, hi);
+    }
+
+    /// The summary at `lo`, where `flush_thunk` would find one it can use:
+    /// an [`Event::Head`] whose last boundary, and the one before it when
+    /// the range passes two, are records the block has.
+    fn whole(&self, lo: u32) -> Option<Whole> {
+        let &Event::Head {
+            need,
+            before,
+            after,
+            count,
+            last,
+        } = self.plan.events.get(lo as usize)?
+        else {
+            return None;
+        };
+        let mark = self.block.marks().get(last as usize)?;
+        if count > 1 && last == 0 {
+            return None;
+        }
+        Some(Whole {
+            need,
+            before,
+            after,
+            count,
+            last: i32::try_from(last).ok()?,
+            pc: mark.pc,
+        })
+    }
+
+    /// A flush made in the block's own code, for a host that published its
+    /// tick cells ([`FastMem::tick_plan`](crate::FastMem::tick_plan)).
+    ///
+    /// This is `flush_thunk`'s whole-range path, instruction for
+    /// instruction, and nothing else of it: the same three tests in the
+    /// same order — a replay already under way ([`off::RESUME`]), a summary
+    /// at `lo` (settled here, by [`Compiler::whole`]), the host's headroom
+    /// against the summary's `need` — and then the same seven fields of the
+    /// context written with the same values. The one difference is the
+    /// host's half: where the thunk calls
+    /// [`IrHost::stretch`](rsemu_ir::IrHost::stretch), this adds the
+    /// stretch's ticks to the host's count, which is what that host
+    /// promised the call is. Any test failing is the call, out of line
+    /// ([`Compiler::flush_stubs`]), which then makes all three again for
+    /// itself — so *whether* a range is replayed whole, and everything a
+    /// range that is not does, are exactly what they were.
+    ///
+    /// `rax` and `rcx` only, both scratch: every flush is a call site to
+    /// the allocator already, so nothing lives in either across this point.
+    fn flush_in_place(&mut self, cells: TickCells, whole: Whole, lo: u32, hi: u32) {
+        let mut slow: Vec<Fixup> = Vec::new();
+        // A deferred load's slow path may have replayed part of this range
+        // already, and only a range holding one can have been.
+        if self.plan.access.iter().flatten().any(|&(l, _)| l == lo) {
+            self.asm
+                .alu_mi(Alu::Cmp, Reg::Rbx, off::RESUME, lo.cast_signed());
+            slow.push(self.asm.jcc(Cc::A));
+        }
+        let total = i32::from(whole.before) + i32::from(whole.after);
+        if whole.need != 0 || total != 0 {
+            self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::HOST);
+        }
+        if whole.need != 0 {
+            // `room = limit.saturating_sub(used)`, and `room < need` is the
+            // call. A borrow is a room of zero, which is below any `need`
+            // that is not zero — and a `need` of zero asks nothing, exactly
+            // as zero headroom satisfies it in the thunk.
+            self.asm.mov_rm(Reg::Rcx, Reg::Rax, cells.limit());
+            self.asm.alu_rm(Alu::Sub, Reg::Rcx, Reg::Rax, cells.used());
+            slow.push(self.asm.jcc(Cc::B));
+            self.asm.alu_ri(Alu::Cmp, Reg::Rcx, i32::from(whole.need));
+            slow.push(self.asm.jcc(Cc::B));
+        }
+        if total != 0 {
+            self.asm.alu_mi(Alu::Add, Reg::Rax, cells.used(), total);
+        }
+        // `retired = ticks + before`, `ticks = retired + after`.
+        self.asm.mov_rm(Reg::Rcx, Reg::Rbx, off::TICKS);
+        if whole.before != 0 {
+            self.asm.alu_ri(Alu::Add, Reg::Rcx, i32::from(whole.before));
+        }
+        self.asm.mov_mr(Reg::Rbx, off::RETIRED, Reg::Rcx);
+        if whole.after != 0 {
+            self.asm.alu_ri(Alu::Add, Reg::Rcx, i32::from(whole.after));
+        }
+        if total != 0 {
+            self.asm.mov_mr(Reg::Rbx, off::TICKS, Reg::Rcx);
+        }
+        self.asm
+            .alu_mi(Alu::Add, Reg::Rbx, off::BOUNDARIES, i32::from(whole.count));
+        self.asm.mov_mi(Reg::Rbx, off::MARK, whole.last);
+        self.asm.mov_mi(Reg::Rbx, off::PUBLISHED, 0);
+        self.asm.mov_ri(Reg::Rax, whole.pc);
+        self.asm.mov_mr(Reg::Rbx, off::BOUNDARY_PC, Reg::Rax);
+        self.asm
+            .mov_mi(Reg::Rbx, off::COMMITTED, i32::from(whole.after != 0));
+        self.ticked = true;
+        if !slow.is_empty() {
+            self.stubs.push(Stub {
+                from: slow,
+                lo,
+                hi,
+                back: self.asm.here(),
+            });
+        }
+    }
+
+    /// The calls the flushes made in place fall back to. Past the block's
+    /// last terminator, which every path leaves through, so nothing falls
+    /// into them; each returns to the instruction after its flush.
+    fn flush_stubs(&mut self) {
+        for stub in ::core::mem::take(&mut self.stubs) {
+            for f in stub.from {
+                self.asm.bind(f);
+            }
+            self.flush_called(stub.lo, stub.hi);
+            let back = self.asm.jmp();
+            self.asm.bind_to(back, stub.back);
+        }
+    }
+
+    /// A flush through [`vt::FLUSH`].
+    fn flush_called(&mut self, lo: u32, hi: u32) {
         self.ctx_to_rdi();
         self.asm.mov_ri32(Reg::Rsi, lo);
         self.asm.mov_ri32(Reg::Rdx, hi);

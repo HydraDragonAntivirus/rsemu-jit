@@ -68,12 +68,12 @@ use alloc::vec::Vec;
 
 use crate::dispatch::{Chain, Frontend, Step, StoreLog};
 use crate::jump::{Ctl, Jump, Jumps, Table};
-use crate::{BlockId, CodeRef, FastMem};
+use crate::{BlockId, CodeRef, FastMem, TickCells};
 use rsemu_core::error::{BusError, Error, Result};
 use rsemu_ir::{Block, Fault, InsnStart, IrHost, MemOp, Opcode, Outcome, RegSlot, Stretch};
 
 use super::buf::{CodeBuf, DEFAULT_CAPACITY};
-use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_deferring};
+use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_ticking};
 
 /// Why a compiled block stopped, as generated code reports it in `rax`.
 ///
@@ -381,19 +381,21 @@ pub const LINK_UNASKED: u64 = u64::MAX;
 
 /// Byte offsets into [`Ctx`], as generated code bakes them in.
 ///
-/// Five fields have no entry, and their absence is the shape of this backend
-/// rather than an oversight: [`Ctx::ticks`], [`Ctx::retired`],
-/// [`Ctx::boundaries`], [`Ctx::boundary_pc`] and [`Ctx::mark`] are written
-/// only by `flush_thunk`, in Rust, through the struct. Generated code stopped
-/// naming them when the bookkeeping moved there. [`Ctx::published`] was a
-/// sixth until an exit could store its own boundary ([`Exits::Stored`]): it
-/// is still cleared only by a flush, and set by the run-time's publish or by
-/// the exit that did the publishing itself.
+/// Five fields — [`Ctx::ticks`], [`Ctx::retired`], [`Ctx::boundaries`],
+/// [`Ctx::boundary_pc`] and [`Ctx::mark`] — are written only by a flush:
+/// by `flush_thunk`, in Rust, through the struct, and by the flush a block
+/// makes in its own code for a host that published its tick cells
+/// (`compile`'s "A flush that does not leave"), which is that thunk's
+/// whole-range path and names them for that. [`Ctx::published`] is cleared
+/// only by a flush too, and set by the run-time's publish or by an exit
+/// that did the publishing itself ([`Exits::Stored`]).
 pub mod off {
     /// [`Ctx::temps`](super::Ctx::temps).
     pub const TEMPS: i32 = 0;
     /// [`Ctx::vt`](super::Ctx::vt).
     pub const VT: i32 = 8;
+    /// [`Ctx::host`](super::Ctx::host).
+    pub const HOST: i32 = 16;
     /// [`Ctx::tlb_base`](super::Ctx::tlb_base).
     pub const TLB_BASE: i32 = 32;
     /// [`Ctx::tlb_mask`](super::Ctx::tlb_mask).
@@ -402,6 +404,16 @@ pub mod off {
     pub const TAG_BITS: i32 = 48;
     /// [`Ctx::out_pc`](super::Ctx::out_pc).
     pub const OUT_PC: i32 = 56;
+    /// [`Ctx::ticks`](super::Ctx::ticks).
+    pub const TICKS: i32 = 64;
+    /// [`Ctx::retired`](super::Ctx::retired).
+    pub const RETIRED: i32 = 72;
+    /// [`Ctx::boundaries`](super::Ctx::boundaries).
+    pub const BOUNDARIES: i32 = 80;
+    /// [`Ctx::boundary_pc`](super::Ctx::boundary_pc).
+    pub const BOUNDARY_PC: i32 = 88;
+    /// [`Ctx::mark`](super::Ctx::mark).
+    pub const MARK: i32 = 96;
     /// [`Ctx::fault_at`](super::Ctx::fault_at).
     pub const FAULT_AT: i32 = 104;
     /// [`Ctx::fault_error`](super::Ctx::fault_error).
@@ -447,6 +459,22 @@ pub mod off {
     /// [`Ctx::fast_loaded`](super::Ctx::fast_loaded).
     pub const FAST_LOADED: i32 = 336;
 }
+
+/// The offsets the flush made in place writes through, asserted: the other
+/// entries of [`off`] are covered by this module's tests, and these are the
+/// ones a thunk used to be the only writer of.
+const _: () = {
+    use ::core::mem::offset_of;
+    assert!(offset_of!(Ctx, host) == off::HOST as usize);
+    assert!(offset_of!(Ctx, ticks) == off::TICKS as usize);
+    assert!(offset_of!(Ctx, retired) == off::RETIRED as usize);
+    assert!(offset_of!(Ctx, boundaries) == off::BOUNDARIES as usize);
+    assert!(offset_of!(Ctx, boundary_pc) == off::BOUNDARY_PC as usize);
+    assert!(offset_of!(Ctx, mark) == off::MARK as usize);
+    assert!(offset_of!(Ctx, published) == off::PUBLISHED as usize);
+    assert!(offset_of!(Ctx, committed) == off::COMMITTED as usize);
+    assert!(offset_of!(Ctx, resume) == off::RESUME as usize);
+};
 
 /// The direct-link thunk: what a block calls at its exit instead of returning.
 ///
@@ -1480,6 +1508,13 @@ pub struct Engine {
     /// Whether blocks compiled from now on defer an inlined load's
     /// bookkeeping (`compile::compile_deferring`).
     defer_loads: bool,
+    /// The host tick cells blocks compiled from now on advance for
+    /// themselves (`compile::compile_ticking`), if any.
+    tick_cells: Option<TickCells>,
+    /// The cells some block in the buffer advances for itself —
+    /// [`Compiled::ticks_in_place`] — and so the ones a host must have to
+    /// be run against this buffer. Cleared with the buffer.
+    ticked: Option<TickCells>,
     ticks: u64,
     boundaries: u64,
     mark: Option<u32>,
@@ -1515,6 +1550,8 @@ impl Engine {
             stored: 0,
             links: false,
             defer_loads: false,
+            tick_cells: None,
+            ticked: None,
             ticks: 0,
             boundaries: 0,
             mark: None,
@@ -1586,6 +1623,23 @@ impl Engine {
     /// Blocks already compiled keep what they were compiled under.
     pub fn set_defer_loads(&mut self, defer: bool) {
         self.defer_loads = defer;
+    }
+
+    /// Where the host blocks compiled from now on will run against counts
+    /// its ticks, if it published that ([`FastMem::tick_plan`],
+    /// [`TickPlan::cells`](crate::TickPlan::cells)): such a block makes a
+    /// flush the host would be handed whole in its own code, with no call.
+    /// [`Dispatcher`](crate::Dispatcher) sets it from the host it is about
+    /// to compile for, as it sets [`Engine::set_exits`].
+    ///
+    /// Blocks already compiled keep what they were compiled under, and this
+    /// engine will not enter the buffer against a host whose cells are not
+    /// the ones some block in it names: [`Engine::run`] answers `None`, as
+    /// for stale code, and the caller interprets the block. One buffer holds
+    /// code for one set of cells; a block compiled under another while it
+    /// does makes its flushes through the call.
+    pub fn set_ticks(&mut self, cells: Option<TickCells>) {
+        self.tick_cells = cells;
     }
 
     /// Fill the temporary frame with `value`, for a differential that needs to
@@ -1689,13 +1743,18 @@ impl Engine {
     ///
     /// [`Refusal`], naming the op or the shape that stopped it.
     pub fn compile(&mut self, block: &Block) -> ::core::result::Result<CodeRef, Refusal> {
-        let compiled = match compile_deferring(
+        let cells = match (self.tick_cells, self.ticked) {
+            (Some(new), Some(held)) if new != held => None,
+            (cells, _) => cells,
+        };
+        let compiled = match compile_ticking(
             block,
             self.regs,
             self.slots,
             self.exits,
             self.links,
             self.defer_loads,
+            cells,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1710,6 +1769,7 @@ impl Engine {
                 self.arena.clear();
                 self.in_place = false;
                 self.stored = 0;
+                self.ticked = None;
                 self.stats.resets += 1;
                 self.buf
                     .push(compiled.code())
@@ -1719,6 +1779,9 @@ impl Engine {
         let index = u32::try_from(self.arena.len()).map_err(|_| Refusal::CodeBufferFull)?;
         self.in_place |= compiled.reads_slots_in_place();
         self.stored = self.stored.max(compiled.stores_slots());
+        if let Some(cells) = compiled.ticks_in_place() {
+            self.ticked = Some(cells);
+        }
         let placed = compiled.at(offset);
         let chain = placed.chain_entry();
         self.arena.push(placed);
@@ -1923,6 +1986,15 @@ impl Engine {
                 }
                 _ => return None,
             }
+        }
+        // And code that advances the host's tick count for itself names two
+        // cells by their place in the host. This host's, or the code is not
+        // entered: an offset is only as good as the host it was taken from,
+        // and `TickPlan::cells` has checked these lie inside this one.
+        if let Some(cells) = self.ticked
+            && host.tick_plan().and_then(|p| p.cells(&*host)) != Some(cells)
+        {
+            return None;
         }
         // SAFETY: the caller's obligation, stated above. Nothing has run yet,
         // so this is the reference the caller handed over. It is read out
