@@ -116,7 +116,10 @@ where
         // The blocks entered through the jump table, which are steps this
         // chain did not make either — and the last of them is the block
         // this step closes.
-        if let Some((blocks, insns, id)) = ctl.jumps.settle() {
+        // Asked of the host's type, so that for one that keeps no jump
+        // table none of this is here at all.
+        let jumping = super::abi::host_of::<H>(c).jumps();
+        if jumping && let Some((blocks, insns, id)) = ctl.jumps.settle() {
             chain.jumped(blocks, insns, id);
         }
         // The rounds a direct self-link took, which are steps this chain did
@@ -149,7 +152,7 @@ where
         let step = chain.step(next, retired, super::abi::host_of::<H>(c));
         // A step that took a block out of the cache: the table names blocks
         // by address, so it forgets all of them.
-        if chain.take_stale() {
+        if jumping && chain.take_stale() {
             ctl.jumps.forget();
         }
         let Step::Go { id, code, entry } = step else {
@@ -165,17 +168,19 @@ where
         // What the chain may still enter without a step, and — where a
         // probe missed at this boundary — the block it went on to, for the
         // next one that asks.
-        ctl.jumps.budget = chain.link_budget();
-        ctl.jumps.fill(|| Jump {
-            target: entry,
-            block: c.block as u64,
-            events: code.events,
-            event_count: u64::from(code.event_count),
-            entry_pc: block.entry_pc,
-            note: super::abi::host_of::<H>(c).jump_note(),
-            id: Some(id),
-            ..Jump::default()
-        });
+        if jumping {
+            ctl.jumps.budget = chain.link_budget();
+            ctl.jumps.fill(|| Jump {
+                target: entry,
+                block: c.block as u64,
+                events: code.events,
+                event_count: u64::from(code.event_count),
+                entry_pc: block.entry_pc,
+                note: super::abi::host_of::<H>(c).jump_note(),
+                id: Some(id),
+                ..Jump::default()
+            });
+        }
         c.events = code.events as *const Event;
         c.event_count = u64::from(code.event_count);
         // Everything `Engine::run` sets afresh for a block, set afresh. The
