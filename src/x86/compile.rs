@@ -1453,7 +1453,6 @@ struct Whole {
 struct Link {
     at: usize,
     ticks: u32,
-    insns: u32,
     cond: Option<CondLink>,
 }
 
@@ -1908,7 +1907,6 @@ impl<'a> Compiler<'a> {
             return Some(Link {
                 at,
                 ticks: exit_ticks,
-                insns: exit_count.saturating_sub(1),
                 cond: None,
             });
         };
@@ -1923,11 +1921,11 @@ impl<'a> Compiler<'a> {
         if blo != 0 || lo == 0 {
             return None;
         }
-        let (body_ticks, body_count) = head(0)?;
+        let (body_ticks, _body_count) = head(0)?;
+        let _ = exit_count;
         Some(Link {
             at,
             ticks: body_ticks.checked_add(exit_ticks)?,
-            insns: (body_count + exit_count).saturating_sub(1),
             cond: Some(CondLink {
                 br,
                 target: insts[br].aux as usize,
@@ -1948,7 +1946,6 @@ impl<'a> Compiler<'a> {
     fn link(&mut self, link: Link) {
         let at = link.at;
         let ticks = i32::try_from(link.ticks).unwrap_or(i32::MAX);
-        let insns = i32::try_from(link.insns).unwrap_or(i32::MAX);
         let mut slow = Vec::new();
         self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::LINK_ROOM);
         // Not asked yet in this entry: ask. A call where the exit's flush is
@@ -1969,11 +1966,9 @@ impl<'a> Compiler<'a> {
         self.asm.alu_ri(Alu::Sub, Reg::Rax, ticks);
         self.asm.mov_mr(Reg::Rbx, off::LINK_ROOM, Reg::Rax);
         self.asm.alu_mi(Alu::Sub, Reg::Rbx, off::LINK_BUDGET, 1);
+        // `hand_over` derives `LINKED`, `LINKED_INSNS` and `BLOCKS_RUN` from
+        // `OWED` once when the loop exits, saving three RMWs per round.
         self.bump(off::OWED);
-        self.bump(off::LINKED);
-        self.asm
-            .alu_mi(Alu::Add, Reg::Rbx, off::LINKED_INSNS, insns);
-        self.bump(off::BLOCKS_RUN);
         let only = self.entry_slots.clone();
         let stored = self.publish_exit_only(at, Some(&only));
         debug_assert!(stored, "a self-link whose exit is not stored in place");

@@ -846,6 +846,9 @@ unsafe extern "sysv64" fn hand_over_thunk<H: IrHost + FastMem>(raw: *mut c_void,
 /// and the exit's over the taken side, and is handed over as both.
 fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], second: u64) {
     let owed = ::core::mem::take(&mut c.owed);
+    if owed == 0 {
+        return;
+    }
     let Some(body) = summarised(block, all, 0) else {
         return;
     };
@@ -857,9 +860,50 @@ fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], sec
             None => return,
         }
     };
+    let insns_per_round = match &exit {
+        Some(e) => body.count.wrapping_add(e.count).saturating_sub(1),
+        None => body.count.saturating_sub(1),
+    };
+    c.linked = c.linked.wrapping_add(owed);
+    c.linked_insns = c
+        .linked_insns
+        .wrapping_add(owed.wrapping_mul(insns_per_round));
+    c.blocks_run = c.blocks_run.wrapping_add(owed);
     // SAFETY: `c.host` is the `&mut H` the run was entered with, live for
     // the whole call and borrowed by nothing else while a thunk runs.
     let host = unsafe { host_of::<H>(c) };
+    if let Some(cells) = host.tick_plan().and_then(|p| p.cells(&*host)) {
+        // Call `stretch` once to establish `cur_*`, fold the middle `owed - 2`
+        // rounds directly into `cells.used()`, and call `stretch` once more for
+        // the final round so `end*`/`cur_*` match exact replay in O(1) time.
+        let round_ticks = body
+            .before
+            .wrapping_add(body.after)
+            .wrapping_add(exit.as_ref().map_or(0, |e| e.before.wrapping_add(e.after)));
+        host.stretch(&body);
+        if let Some(exit) = &exit {
+            host.stretch(exit);
+        }
+        if owed >= 2 {
+            let extra = round_ticks.wrapping_mul(owed - 2);
+            if extra != 0 {
+                // SAFETY: `cells.used()` is a verified `u64` field offset
+                // inside `*host`, which is exclusively borrowed here.
+                unsafe {
+                    let used_ptr = (&raw mut *host)
+                        .cast::<u8>()
+                        .offset(cells.used() as isize)
+                        .cast::<u64>();
+                    *used_ptr = (*used_ptr).wrapping_add(extra);
+                }
+            }
+            host.stretch(&body);
+            if let Some(exit) = &exit {
+                host.stretch(exit);
+            }
+        }
+        return;
+    }
     for _ in 0..owed {
         host.stretch(&body);
         if let Some(exit) = &exit {
