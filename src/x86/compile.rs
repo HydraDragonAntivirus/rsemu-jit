@@ -853,11 +853,29 @@ pub fn compile_ticking_fast_load(
     ticks: Option<TickCells>,
     fast_load: Option<(u64, i32)>,
 ) -> Result<Compiled, Refusal> {
+    compile_ticking_fast(block, regs, slots, exits, links, defer, ticks, fast_load, None)
+}
+
+/// [`compile_ticking_fast_load`] with an optional inline fast-store 1-entry
+/// page cache plan `(clocks, bus_locked_off, last_vpage_off, last_tag_off)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_ticking_fast(
+    block: &Block,
+    regs: Regs,
+    slots: Slots,
+    exits: Exits,
+    links: bool,
+    defer: bool,
+    ticks: Option<TickCells>,
+    fast_load: Option<(u64, i32)>,
+    fast_store: Option<(u64, i32, i32, i32)>,
+) -> Result<Compiled, Refusal> {
     let mut compiler = Compiler::new(block, regs, slots, defer)?;
     compiler.exit_policy = exits;
     compiler.links = links;
     compiler.ticks = ticks;
     compiler.fast_load = fast_load;
+    compiler.fast_store = fast_store;
     compiler.run()
 }
 
@@ -1427,6 +1445,8 @@ struct Compiler<'a> {
     ticked: bool,
     /// Optional inline fast-load plan `(clocks, bus_locked_offset)`.
     fast_load: Option<(u64, i32)>,
+    /// Optional inline fast-store plan `(clocks, bus_locked_off, last_vpage_off, last_tag_off)`.
+    fast_store: Option<(u64, i32, i32, i32)>,
     /// The calls the flushes made in place fall back to, emitted past the
     /// block's last instruction.
     stubs: Vec<Stub>,
@@ -1642,6 +1662,7 @@ impl<'a> Compiler<'a> {
             ticks: None,
             ticked: false,
             fast_load: None,
+            fast_store: None,
             stubs: Vec::new(),
         })
     }
@@ -4150,11 +4171,40 @@ impl<'a> Compiler<'a> {
             // it arrives already truncated to the access width, and a host is
             // entitled to rely on that. Here the only consumer is the `mov`.
             self.asm.store_trunc(Reg::Rdx, 0, Reg::Rax, bytes);
-            self.ctx_to_rdi();
-            self.asm.mov_rm(Reg::Rsi, Reg::Rsp, PARKED);
-            self.asm.mov_ri(Reg::Rdx, bytes);
-            self.call(vt::FAST_STORE);
-            self.bump(off::FAST_WRITES);
+            if let (Some(cells), Some((clocks, bus_locked_off, last_vpage_off, last_tag_off))) =
+                (self.ticks, self.fast_store)
+                && let Ok(clocks) = i32::try_from(clocks)
+            {
+                // Repeated store to the cached page/tag skips `vt::FAST_STORE`.
+                self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::HOST);
+                self.asm.mov_rm(Reg::Rax, Reg::Rsp, PARKED);
+                self.asm.mov_ri(Reg::Rcx, !PAGE_MASK);
+                self.asm.alu_rr(Alu::And, Reg::Rax, Reg::Rcx);
+                self.asm.alu_rm(Alu::Cmp, Reg::Rax, Reg::Rsi, last_vpage_off);
+                let miss_page = self.asm.jcc(Cc::Ne);
+                self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::ST_TAG);
+                self.asm.alu_rm(Alu::Cmp, Reg::Rax, Reg::Rsi, last_tag_off);
+                let miss_tag = self.asm.jcc(Cc::Ne);
+                self.asm.alu_mi(Alu::Add, Reg::Rsi, cells.used(), clocks);
+                self.asm.mov_mi(Reg::Rsi, cells.cur_access(), 1);
+                self.asm.mov_mi(Reg::Rsi, bus_locked_off, 0);
+                self.bump(off::FAST_WRITES);
+                let hit_done = self.asm.jmp();
+                self.asm.bind(miss_page);
+                self.asm.bind(miss_tag);
+                self.ctx_to_rdi();
+                self.asm.mov_rm(Reg::Rsi, Reg::Rsp, PARKED);
+                self.asm.mov_ri(Reg::Rdx, bytes);
+                self.call(vt::FAST_STORE);
+                self.bump(off::FAST_WRITES);
+                self.asm.bind(hit_done);
+            } else {
+                self.ctx_to_rdi();
+                self.asm.mov_rm(Reg::Rsi, Reg::Rsp, PARKED);
+                self.asm.mov_ri(Reg::Rdx, bytes);
+                self.call(vt::FAST_STORE);
+                self.bump(off::FAST_WRITES);
+            }
             joined = Some(self.asm.jmp());
         }
 

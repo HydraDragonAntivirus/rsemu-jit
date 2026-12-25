@@ -1421,12 +1421,20 @@ impl Dispatcher {
                         engine.set_ticks(cells);
                         #[cfg(all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"))]
                         {
-                            let fl = host.fast_load_plan().and_then(|(clocks, ptr)| {
-                                let base = (&raw const *host).cast::<u8>() as usize;
-                                let off = (ptr.cast::<u8>() as usize).checked_sub(base)?;
-                                i32::try_from(off).ok().map(|o| (clocks, o))
-                            });
+                            let base = (&raw const *host).cast::<u8>() as usize;
+                            let off_of = |ptr: *mut u64| -> Option<i32> {
+                                i32::try_from((ptr.cast::<u8>() as usize).checked_sub(base)?).ok()
+                            };
+                            let fl = host
+                                .fast_load_plan()
+                                .and_then(|(clocks, ptr)| Some((clocks, off_of(ptr)?)));
                             engine.set_fast_load(fl);
+                            let fs = host.fast_store_plan().and_then(
+                                |(clocks, bl, vp, tg)| {
+                                    Some((clocks, off_of(bl)?, off_of(vp)?, off_of(tg)?))
+                                },
+                            );
+                            engine.set_fast_store(fs);
                         }
                         match engine.compile(block) {
                             Ok(code) => Some(code),

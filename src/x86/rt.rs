@@ -73,7 +73,7 @@ use rsemu_core::error::{BusError, Error, Result};
 use rsemu_ir::{Block, Fault, InsnStart, IrHost, MemOp, Opcode, Outcome, RegSlot, Stretch};
 
 use super::buf::{CodeBuf, DEFAULT_CAPACITY};
-use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_ticking_fast_load};
+use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_ticking_fast};
 
 /// Why a compiled block stopped, as generated code reports it in `rax`.
 ///
@@ -1580,6 +1580,11 @@ pub struct Engine {
     fast_load: Option<(u64, i32)>,
     /// Fast-load plan some block in the buffer was compiled against.
     fast_loaded_plan: Option<(u64, i32)>,
+    /// Optional inline fast-store plan:
+    /// `(clocks, bus_locked_off, last_vpage_off, last_tag_off)`.
+    fast_store: Option<(u64, i32, i32, i32)>,
+    /// Fast-store plan some block in the buffer was compiled against.
+    fast_stored_plan: Option<(u64, i32, i32, i32)>,
     /// The cells some block in the buffer advances for itself —
     /// [`Compiled::ticks_in_place`] — and so the ones a host must have to
     /// be run against this buffer. Cleared with the buffer.
@@ -1622,6 +1627,8 @@ impl Engine {
             tick_cells: None,
             fast_load: None,
             fast_loaded_plan: None,
+            fast_store: None,
+            fast_stored_plan: None,
             ticked: None,
             ticks: 0,
             boundaries: 0,
@@ -1717,6 +1724,11 @@ impl Engine {
     /// compiled from now on.
     pub fn set_fast_load(&mut self, plan: Option<(u64, i32)>) {
         self.fast_load = plan;
+    }
+
+    /// Set the inline fast-store plan for blocks compiled from now on.
+    pub fn set_fast_store(&mut self, plan: Option<(u64, i32, i32, i32)>) {
+        self.fast_store = plan;
     }
 
     /// Fill the temporary frame with `value`, for a differential that needs to
@@ -1824,7 +1836,7 @@ impl Engine {
             (Some(new), Some(held)) if new != held => None,
             (cells, _) => cells,
         };
-        let compiled = match compile_ticking_fast_load(
+        let compiled = match compile_ticking_fast(
             block,
             self.regs,
             self.slots,
@@ -1833,6 +1845,7 @@ impl Engine {
             self.defer_loads,
             cells,
             self.fast_load.filter(|_| cells.is_some()),
+            self.fast_store.filter(|_| cells.is_some()),
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1849,6 +1862,7 @@ impl Engine {
                 self.stored = 0;
                 self.ticked = None;
                 self.fast_loaded_plan = None;
+                self.fast_stored_plan = None;
                 self.stats.resets += 1;
                 self.buf
                     .push(compiled.code())
@@ -1865,6 +1879,11 @@ impl Engine {
             && let Some(fl) = self.fast_load
         {
             self.fast_loaded_plan = Some(fl);
+        }
+        if cells.is_some()
+            && let Some(fs) = self.fast_store
+        {
+            self.fast_stored_plan = Some(fs);
         }
         let placed = compiled.at(offset);
         let chain = placed.chain_entry();
@@ -2087,6 +2106,20 @@ impl Engine {
                 i32::try_from(off).ok().map(|o| (clocks, o))
             });
             if cur != Some(fl) {
+                return None;
+            }
+        }
+        if let Some(fs) = self.fast_stored_plan {
+            let base = (&raw const *host).cast::<u8>() as usize;
+            let off_of = |ptr: *mut u64| -> Option<i32> {
+                i32::try_from((ptr.cast::<u8>() as usize).checked_sub(base)?).ok()
+            };
+            let cur = host
+                .fast_store_plan()
+                .and_then(|(clocks, bl, vp, tg)| {
+                    Some((clocks, off_of(bl)?, off_of(vp)?, off_of(tg)?))
+                });
+            if cur != Some(fs) {
                 return None;
             }
         }

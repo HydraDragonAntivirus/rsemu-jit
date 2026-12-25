@@ -435,6 +435,16 @@ pub trait FastMem {
         None
     }
 
+    /// Optional 1-entry store-page cache for inline fast-store bookkeeping.
+    ///
+    /// Returns `(clocks, bus_locked_ptr, last_vpage_ptr, last_tag_ptr)` when a
+    /// repeated store to the cached virtual page (matching `st_tag`) needs no
+    /// dirty-bitmap mark, SMC check, reservation break, or position publish.
+    /// Default `None`.
+    fn fast_store_plan(&mut self) -> Option<(u64, *mut u64, *mut u64, *mut u64)> {
+        None
+    }
+
     /// Whether a block that goes back to its own entry may do it without a
     /// call — `jit::x86`'s direct self-link — and so whether a backend asks
     /// [`FastMem::link_room`] at all.
