@@ -147,6 +147,16 @@ struct Scratch {
     /// The count [`Scratch::ticks`] may not reach: the allowance, or all
     /// the room there is. The cell [`FastMem::tick_plan`] publishes.
     limit: u64,
+    /// The boundary cells [`FastMem::tick_plan`] publishes. This host keeps
+    /// no boundary state a flush in place would have to move, so nothing here
+    /// is read; they are fields of it because generated code writes through
+    /// offsets from the host and every published cell must be one.
+    end: u64,
+    end_ok: u64,
+    end_access: u64,
+    cur_end: u64,
+    cur_end_ok: u64,
+    cur_access: u64,
     /// Whether this host answers [`FastMem::defers_loads`].
     deferring: bool,
     /// What [`FastMem::fast_loads`] was last told.
@@ -218,6 +228,12 @@ impl Scratch {
             stored: false,
             ticking: false,
             limit: u64::MAX,
+            end: 0,
+            end_ok: 0,
+            end_access: 0,
+            cur_end: 0,
+            cur_end_ok: 0,
+            cur_access: 0,
             deferring: false,
             fast_loaded: None,
         }
@@ -429,6 +445,12 @@ impl FastMem for Scratch {
         self.ticking.then_some(TickPlan {
             used: &raw mut self.ticks,
             limit: &raw const self.limit,
+            end: &raw mut self.end,
+            end_ok: &raw mut self.end_ok,
+            end_access: &raw mut self.end_access,
+            cur_end: &raw mut self.cur_end,
+            cur_end_ok: &raw mut self.cur_end_ok,
+            cur_access: &raw mut self.cur_access,
         })
     }
 

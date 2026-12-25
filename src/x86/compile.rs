@@ -1418,6 +1418,14 @@ struct Stub {
     back: usize,
 }
 
+/// The last byte of the encoding of the guest instruction `mark` begins, or
+/// `None` for an exit boundary, which says so by carrying `next_pc == pc`.
+#[inline]
+fn end_of(mark: &rsemu_ir::InsnStart) -> Option<u64> {
+    let len = mark.next_pc.wrapping_sub(mark.pc);
+    (len != 0).then(|| mark.pc.wrapping_add(len - 1))
+}
+
 /// A flush range's summary, as [`Compiler::flush_in_place`] needs it: the
 /// [`Event::Head`] and the PC of the boundary it names.
 #[derive(Debug, Clone, Copy)]
@@ -1428,6 +1436,8 @@ struct Whole {
     count: u16,
     last: i32,
     pc: u64,
+    end: Option<u64>,
+    prev: Option<Option<u64>>,
 }
 
 /// A direct self-link ([`Compiler::self_link`]): the `goto_tb` back to the
@@ -2306,6 +2316,11 @@ impl<'a> Compiler<'a> {
         if count > 1 && last == 0 {
             return None;
         }
+        let prev = if count > 1 {
+            Some(end_of(self.block.marks().get(last as usize - 1)?))
+        } else {
+            None
+        };
         Some(Whole {
             need,
             before,
@@ -2313,6 +2328,8 @@ impl<'a> Compiler<'a> {
             count,
             last: i32::try_from(last).ok()?,
             pc: mark.pc,
+            end: end_of(mark),
+            prev,
         })
     }
 
@@ -2345,9 +2362,9 @@ impl<'a> Compiler<'a> {
             slow.push(self.asm.jcc(Cc::A));
         }
         let total = i32::from(whole.before) + i32::from(whole.after);
-        if whole.need != 0 || total != 0 {
-            self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::HOST);
-        }
+        // The host pointer, always: the boundary cells below are written
+        // through it even when this flush moves no tick.
+        self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::HOST);
         if whole.need != 0 {
             // `room = limit.saturating_sub(used)`, and `room < need` is the
             // call. A borrow is a room of zero, which is below any `need`
@@ -2374,6 +2391,33 @@ impl<'a> Compiler<'a> {
         if total != 0 {
             self.asm.mov_mr(Reg::Rbx, off::TICKS, Reg::Rcx);
         }
+        // The boundary state a called stretch would have left in the host,
+        // written to the host's own cells and in the same order: a range of
+        // more than one boundary retires the one before `last` with no access
+        // of its own, and a range of one retires what the host still had open.
+        // `whole.prev` is `Some` exactly when there was one.
+        match whole.prev {
+            Some(prev) => {
+                let (value, ok) = prev.map_or((0, 0), |end| (end, 1));
+                self.asm.mov_ri(Reg::Rcx, value);
+                self.asm.mov_mr(Reg::Rax, cells.end(), Reg::Rcx);
+                self.asm.mov_mi(Reg::Rax, cells.end_ok(), ok);
+                self.asm.mov_mi(Reg::Rax, cells.end_access(), 0);
+            }
+            None => {
+                self.asm.mov_rm(Reg::Rcx, Reg::Rax, cells.cur_end());
+                self.asm.mov_mr(Reg::Rax, cells.end(), Reg::Rcx);
+                self.asm.mov_rm(Reg::Rcx, Reg::Rax, cells.cur_end_ok());
+                self.asm.mov_mr(Reg::Rax, cells.end_ok(), Reg::Rcx);
+                self.asm.mov_rm(Reg::Rcx, Reg::Rax, cells.cur_access());
+                self.asm.mov_mr(Reg::Rax, cells.end_access(), Reg::Rcx);
+            }
+        }
+        let (value, ok) = whole.end.map_or((0, 0), |end| (end, 1));
+        self.asm.mov_ri(Reg::Rcx, value);
+        self.asm.mov_mr(Reg::Rax, cells.cur_end(), Reg::Rcx);
+        self.asm.mov_mi(Reg::Rax, cells.cur_end_ok(), ok);
+        self.asm.mov_mi(Reg::Rax, cells.cur_access(), 0);
         self.asm
             .alu_mi(Alu::Add, Reg::Rbx, off::BOUNDARIES, i32::from(whole.count));
         self.asm.mov_mi(Reg::Rbx, off::MARK, whole.last);

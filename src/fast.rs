@@ -124,8 +124,22 @@ pub struct SlotStorePlan {
 
 /// A host's tick counter, as a backend may advance it in place.
 ///
-/// What [`FastMem::tick_plan`] answers: the two cells a flush of deferred
-/// bookkeeping reads and the one it writes.
+/// What [`FastMem::tick_plan`] answers: the cells a flush of deferred
+/// bookkeeping reads and writes.
+///
+/// # Why the boundary cells are here and not in a stop
+///
+/// A flush of a whole range is one `stretch` the host would have been handed,
+/// and for a host that cares about where the guest's last instruction ended
+/// (`x86`, whose open bus and fault-length report are read off it) skipping
+/// the call is only safe if the same update *is* made somewhere. Reporting it
+/// at the next stop instead is not the same update: an access the host heard
+/// of after the flush and an access it heard of before one are
+/// indistinguishable by then, and the two differ in exactly the bit
+/// [`IrHost::stretch`](rsemu_ir::IrHost::stretch) resets (`cur_access`).
+///
+/// Making them cells of the host means generated code writes them in program
+/// order with the host's own updates, so the ordering question does not arise.
 #[derive(Debug, Clone, Copy)]
 pub struct TickPlan {
     /// The ticks charged so far, **with write provenance**.
@@ -134,6 +148,20 @@ pub struct TickPlan {
     /// [`IrHost::headroom`](rsemu_ir::IrHost::headroom) is this less that,
     /// or zero where that is the greater.
     pub limit: *const u64,
+    /// The last byte of the encoding of the last instruction that **retired**,
+    /// or unspecified where `end_ok` is zero.
+    pub end: *mut u64,
+    /// One where [`TickPlan::end`] names a byte, zero where there is none.
+    pub end_ok: *mut u64,
+    /// Whether that instruction made a data access.
+    pub end_access: *mut u64,
+    /// The last byte of the encoding of the instruction whose boundary is
+    /// open, or unspecified where `cur_end_ok` is zero.
+    pub cur_end: *mut u64,
+    /// One where [`TickPlan::cur_end`] names a byte, zero where there is none.
+    pub cur_end_ok: *mut u64,
+    /// Whether the open boundary's instruction has made a data access.
+    pub cur_access: *mut u64,
 }
 
 /// Where a [`TickPlan`]'s cells are, relative to the host that published
@@ -143,6 +171,12 @@ pub struct TickPlan {
 pub struct TickCells {
     used: i32,
     limit: i32,
+    end: i32,
+    end_ok: i32,
+    end_access: i32,
+    cur_end: i32,
+    cur_end_ok: i32,
+    cur_access: i32,
 }
 
 impl TickCells {
@@ -158,6 +192,48 @@ impl TickCells {
     #[must_use]
     pub fn limit(&self) -> i32 {
         self.limit
+    }
+
+    /// The byte offset of [`TickPlan::end`] from the host.
+    #[inline]
+    #[must_use]
+    pub fn end(&self) -> i32 {
+        self.end
+    }
+
+    /// The byte offset of [`TickPlan::end_ok`] from the host.
+    #[inline]
+    #[must_use]
+    pub fn end_ok(&self) -> i32 {
+        self.end_ok
+    }
+
+    /// The byte offset of [`TickPlan::end_access`] from the host.
+    #[inline]
+    #[must_use]
+    pub fn end_access(&self) -> i32 {
+        self.end_access
+    }
+
+    /// The byte offset of [`TickPlan::cur_end`] from the host.
+    #[inline]
+    #[must_use]
+    pub fn cur_end(&self) -> i32 {
+        self.cur_end
+    }
+
+    /// The byte offset of [`TickPlan::cur_end_ok`] from the host.
+    #[inline]
+    #[must_use]
+    pub fn cur_end_ok(&self) -> i32 {
+        self.cur_end_ok
+    }
+
+    /// The byte offset of [`TickPlan::cur_access`] from the host.
+    #[inline]
+    #[must_use]
+    pub fn cur_access(&self) -> i32 {
+        self.cur_access
     }
 }
 
@@ -178,6 +254,12 @@ impl TickPlan {
         Some(TickCells {
             used: offset(self.used as usize)?,
             limit: offset(self.limit as usize)?,
+            end: offset(self.end as usize)?,
+            end_ok: offset(self.end_ok as usize)?,
+            end_access: offset(self.end_access as usize)?,
+            cur_end: offset(self.cur_end as usize)?,
+            cur_end_ok: offset(self.cur_end_ok as usize)?,
+            cur_access: offset(self.cur_access as usize)?,
         })
     }
 }
@@ -507,7 +589,11 @@ pub trait FastMem {
     ///   no call counted, nothing a later answer depends on. A host for
     ///   which a stretch is more than the count moving cannot tell a
     ///   backend that skipped the call from one that made it, and that
-    ///   indistinguishability is what is being promised.
+    ///   indistinguishability is what is being promised. A host that keeps
+    ///   state a stretch *would* have moved — x86's open bus and fault length
+    ///   are read off the last two boundaries — publishes those cells in the
+    ///   same plan, and the flush that skips the call writes them itself, in
+    ///   the order the stretch would have.
     ///
     /// A host that stops a block for something its tick count does not
     /// show — a stop it raised itself inside a store, say — lowers the
