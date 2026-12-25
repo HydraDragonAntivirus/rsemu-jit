@@ -838,10 +838,26 @@ pub fn compile_ticking(
     defer: bool,
     ticks: Option<TickCells>,
 ) -> Result<Compiled, Refusal> {
+    compile_ticking_fast_load(block, regs, slots, exits, links, defer, ticks, None)
+}
+
+/// [`compile_ticking`] with an optional inline fast-load plan
+/// `(clocks, bus_locked_offset)`.
+pub fn compile_ticking_fast_load(
+    block: &Block,
+    regs: Regs,
+    slots: Slots,
+    exits: Exits,
+    links: bool,
+    defer: bool,
+    ticks: Option<TickCells>,
+    fast_load: Option<(u64, i32)>,
+) -> Result<Compiled, Refusal> {
     let mut compiler = Compiler::new(block, regs, slots, defer)?;
     compiler.exit_policy = exits;
     compiler.links = links;
     compiler.ticks = ticks;
+    compiler.fast_load = fast_load;
     compiler.run()
 }
 
@@ -1409,6 +1425,8 @@ struct Compiler<'a> {
     ticks: Option<TickCells>,
     /// Whether any flush was.
     ticked: bool,
+    /// Optional inline fast-load plan `(clocks, bus_locked_offset)`.
+    fast_load: Option<(u64, i32)>,
     /// The calls the flushes made in place fall back to, emitted past the
     /// block's last instruction.
     stubs: Vec<Stub>,
@@ -1623,6 +1641,7 @@ impl<'a> Compiler<'a> {
             entry_slots,
             ticks: None,
             ticked: false,
+            fast_load: None,
             stubs: Vec::new(),
         })
     }
@@ -3944,14 +3963,24 @@ impl<'a> Compiler<'a> {
             self.load_temp(Reg::Rax, addr);
             slow = self.probe(off::TLB_BASE, off::TLB_MASK, off::TAG_BITS, bytes);
             self.asm.load_zx(Reg::Rax, Reg::Rdx, 0, bytes);
-            // Park the value across the call rather than in a callee-saved
-            // register, which the allocator now owns; see `PARKED`.
-            self.asm.mov_mr(Reg::Rsp, PARKED, Reg::Rax);
-            // The tick the host's own path would have charged for this access.
-            self.ctx_to_rdi();
-            self.call(vt::FAST_TICK);
-            self.bump(off::FAST_HITS);
-            self.asm.mov_rm(Reg::Rax, Reg::Rsp, PARKED);
+            if let (Some(cells), Some((clocks, bus_locked_off))) = (self.ticks, self.fast_load)
+                && let Ok(clocks) = i32::try_from(clocks)
+            {
+                self.asm.mov_rm(Reg::Rdx, Reg::Rbx, off::HOST);
+                self.asm.alu_mi(Alu::Add, Reg::Rdx, cells.used(), clocks);
+                self.asm.mov_mi(Reg::Rdx, cells.cur_access(), 1);
+                self.asm.mov_mi(Reg::Rdx, bus_locked_off, 0);
+                self.bump(off::FAST_HITS);
+            } else {
+                // Park the value across the call rather than in a callee-saved
+                // register, which the allocator now owns; see `PARKED`.
+                self.asm.mov_mr(Reg::Rsp, PARKED, Reg::Rax);
+                // The tick the host's own path would have charged for this access.
+                self.ctx_to_rdi();
+                self.call(vt::FAST_TICK);
+                self.bump(off::FAST_HITS);
+                self.asm.mov_rm(Reg::Rax, Reg::Rsp, PARKED);
+            }
             joined = Some(self.asm.jmp());
         }
 

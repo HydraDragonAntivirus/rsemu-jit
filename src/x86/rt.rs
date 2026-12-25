@@ -73,7 +73,7 @@ use rsemu_core::error::{BusError, Error, Result};
 use rsemu_ir::{Block, Fault, InsnStart, IrHost, MemOp, Opcode, Outcome, RegSlot, Stretch};
 
 use super::buf::{CodeBuf, DEFAULT_CAPACITY};
-use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_ticking};
+use super::compile::{Compiled, Exits, Refusal, Regs, Slots, compile_ticking_fast_load};
 
 /// Why a compiled block stopped, as generated code reports it in `rax`.
 ///
@@ -1576,6 +1576,10 @@ pub struct Engine {
     /// The host tick cells blocks compiled from now on advance for
     /// themselves (`compile::compile_ticking`), if any.
     tick_cells: Option<TickCells>,
+    /// Optional inline fast-load plan: `(clocks, bus_locked_offset)`.
+    fast_load: Option<(u64, i32)>,
+    /// Fast-load plan some block in the buffer was compiled against.
+    fast_loaded_plan: Option<(u64, i32)>,
     /// The cells some block in the buffer advances for itself —
     /// [`Compiled::ticks_in_place`] — and so the ones a host must have to
     /// be run against this buffer. Cleared with the buffer.
@@ -1616,6 +1620,8 @@ impl Engine {
             links: false,
             defer_loads: false,
             tick_cells: None,
+            fast_load: None,
+            fast_loaded_plan: None,
             ticked: None,
             ticks: 0,
             boundaries: 0,
@@ -1705,6 +1711,12 @@ impl Engine {
     /// does makes its flushes through the call.
     pub fn set_ticks(&mut self, cells: Option<TickCells>) {
         self.tick_cells = cells;
+    }
+
+    /// Set the inline fast-load plan `(clocks, bus_locked_offset)` for blocks
+    /// compiled from now on.
+    pub fn set_fast_load(&mut self, plan: Option<(u64, i32)>) {
+        self.fast_load = plan;
     }
 
     /// Fill the temporary frame with `value`, for a differential that needs to
@@ -1812,7 +1824,7 @@ impl Engine {
             (Some(new), Some(held)) if new != held => None,
             (cells, _) => cells,
         };
-        let compiled = match compile_ticking(
+        let compiled = match compile_ticking_fast_load(
             block,
             self.regs,
             self.slots,
@@ -1820,6 +1832,7 @@ impl Engine {
             self.links,
             self.defer_loads,
             cells,
+            self.fast_load.filter(|_| cells.is_some()),
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1835,6 +1848,7 @@ impl Engine {
                 self.in_place = false;
                 self.stored = 0;
                 self.ticked = None;
+                self.fast_loaded_plan = None;
                 self.stats.resets += 1;
                 self.buf
                     .push(compiled.code())
@@ -1846,6 +1860,11 @@ impl Engine {
         self.stored = self.stored.max(compiled.stores_slots());
         if let Some(cells) = compiled.ticks_in_place() {
             self.ticked = Some(cells);
+        }
+        if cells.is_some()
+            && let Some(fl) = self.fast_load
+        {
+            self.fast_loaded_plan = Some(fl);
         }
         let placed = compiled.at(offset);
         let chain = placed.chain_entry();
@@ -2060,6 +2079,16 @@ impl Engine {
             && host.tick_plan().and_then(|p| p.cells(&*host)) != Some(cells)
         {
             return None;
+        }
+        if let Some(fl) = self.fast_loaded_plan {
+            let cur = host.fast_load_plan().and_then(|(clocks, ptr)| {
+                let base = (&raw const *host).cast::<u8>() as usize;
+                let off = (ptr.cast::<u8>() as usize).checked_sub(base)?;
+                i32::try_from(off).ok().map(|o| (clocks, o))
+            });
+            if cur != Some(fl) {
+                return None;
+            }
         }
         // SAFETY: the caller's obligation, stated above. Nothing has run yet,
         // so this is the reference the caller handed over. It is read out

@@ -426,6 +426,15 @@ pub trait FastMem {
     /// the differential harnesses fail on.
     fn note_fast_load(&mut self) {}
 
+    /// Whether this host's inlined load hit may update tick and access cells
+    /// directly without calling [`FastMem::note_fast_load`].
+    ///
+    /// Returns `(clocks, bus_locked_ptr)` when safe (no scheduler position to
+    /// publish and no interrupt that a plain RAM load can raise). Default `None`.
+    fn fast_load_plan(&mut self) -> Option<(u64, *mut u64)> {
+        None
+    }
+
     /// Whether a block that goes back to its own entry may do it without a
     /// call — `jit::x86`'s direct self-link — and so whether a backend asks
     /// [`FastMem::link_room`] at all.

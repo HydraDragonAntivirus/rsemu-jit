@@ -1419,6 +1419,15 @@ impl Dispatcher {
                         // is the one the block is about to run against.
                         let cells = host.tick_plan().and_then(|p| p.cells(&*host));
                         engine.set_ticks(cells);
+                        #[cfg(all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"))]
+                        {
+                            let fl = host.fast_load_plan().and_then(|(clocks, ptr)| {
+                                let base = (&raw const *host).cast::<u8>() as usize;
+                                let off = (ptr.cast::<u8>() as usize).checked_sub(base)?;
+                                i32::try_from(off).ok().map(|o| (clocks, o))
+                            });
+                            engine.set_fast_load(fl);
+                        }
                         match engine.compile(block) {
                             Ok(code) => Some(code),
                             // A refusal is not an error — the block is
