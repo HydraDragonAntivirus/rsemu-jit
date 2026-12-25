@@ -2152,6 +2152,91 @@ impl<'a> Compiler<'a> {
             self.asm.mov_rm(r, Reg::Rsi, i32::from(slot) * 8);
         }
 
+        // Closed-form O(1) trip count when the only loop-carried slot is a
+        // monotonic `iv += step` (`step >= 1`) exited by unsigned `iv_next >= limit`.
+        if exit_pairs.len() == 1
+            && let Some((a, b, Cc::Ae, _)) = folded_br
+        {
+            let (iv_slot, iv_next) = exit_pairs[0];
+            let iv_def = def_of.get(iv_next.index()).copied().flatten();
+            let iv_info = iv_def.and_then(|di| {
+                let dinst = &insts[di];
+                if dinst.op != Opcode::ADD || dinst.ty != Type::I64 {
+                    return None;
+                }
+                let dsrcs = self.block.srcs(di);
+                if dsrcs.len() != 2 {
+                    return None;
+                }
+                let is_iv_load = |t: Temp| -> bool {
+                    def_of
+                        .get(t.index())
+                        .copied()
+                        .flatten()
+                        .is_some_and(|li| {
+                            insts[li].op == Opcode::GET_SLOT
+                                && (insts[li].aux & 0xffff) as u16 == iv_slot
+                        })
+                };
+                if is_iv_load(dsrcs[0])
+                    && let Some(step) = consts.get(dsrcs[1].index()).copied().flatten()
+                    && step >= 1
+                {
+                    Some(step)
+                } else if is_iv_load(dsrcs[1])
+                    && let Some(step) = consts.get(dsrcs[0].index()).copied().flatten()
+                    && step >= 1
+                {
+                    Some(step)
+                } else {
+                    None
+                }
+            });
+            let bound_ok = a == iv_next
+                && (consts.get(b.index()).copied().flatten().is_some()
+                    || def_of
+                        .get(b.index())
+                        .copied()
+                        .flatten()
+                        .is_some_and(|li| {
+                            insts[li].op == Opcode::GET_SLOT
+                                && !written_slot((insts[li].aux & 0xffff) as u16)
+                        }));
+            if let Some(step) = iv_info
+                && bound_ok
+            {
+                let iv_r = find_slot_reg(iv_slot);
+                let lim_r = get_reg(&mut self.asm, Reg::Rcx, b);
+                // If `iv >= limit` already, complete 0 iterations in fast path.
+                self.asm.alu_rr(Alu::Cmp, iv_r, lim_r);
+                let no_fast = self.asm.jcc(Cc::Ae);
+                self.asm.mov_rr(Reg::Rax, lim_r);
+                self.asm.alu_rr(Alu::Sub, Reg::Rax, iv_r);
+                self.asm.alu_ri(Alu::Sub, Reg::Rax, 1);
+                if step != 1 {
+                    self.asm.alu_rr(Alu::Xor, Reg::Rdx, Reg::Rdx);
+                    self.asm.mov_ri(Reg::Rcx, step);
+                    self.asm.div(Reg::Rcx);
+                }
+                self.asm.alu_rr(Alu::Cmp, Reg::Rax, Reg::Rdi);
+                self.asm.cmovcc(Cc::A, Reg::Rax, Reg::Rdi);
+                self.asm.test_rr(Reg::Rax, Reg::Rax);
+                let no_fast2 = self.asm.jcc(Cc::E);
+                self.asm.alu_rr(Alu::Sub, Reg::Rdi, Reg::Rax);
+                if step != 1 {
+                    self.asm.mov_ri(Reg::Rcx, step);
+                    self.asm.imul_rr(Reg::Rax, Reg::Rcx);
+                }
+                self.asm.alu_rr(Alu::Add, iv_r, Reg::Rax);
+                self.asm.mov_mr(Reg::Rbx, off::LINK_ROOM, Reg::Rdi);
+                self.asm.mov_mr(Reg::Rsi, i32::from(iv_slot) * 8, iv_r);
+                self.asm.bind(no_fast);
+                self.asm.bind(no_fast2);
+                self.asm.bind(skip_all);
+                return;
+            }
+        }
+
         let loop_head = self.asm.here();
         for (i, &k) in keep.iter().enumerate() {
             if !k {
