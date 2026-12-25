@@ -3939,8 +3939,7 @@ impl<'a> Compiler<'a> {
         self.asm.alu_rr(Alu::Add, Reg::Rcx, Reg::Rsi);
         // tag = (addr & !PAGE_MASK) | context | valid
         self.asm.mov_rr(Reg::Rdx, Reg::Rax);
-        self.asm.mov_ri(Reg::Rsi, !PAGE_MASK);
-        self.asm.alu_rr(Alu::And, Reg::Rdx, Reg::Rsi);
+        self.asm.alu_ri(Alu::And, Reg::Rdx, (!PAGE_MASK) as i64 as i32);
         self.asm.mov_rm(Reg::Rsi, Reg::Rbx, tag_bits);
         self.asm.alu_rr(Alu::Or, Reg::Rdx, Reg::Rsi);
         let tag = i32::try_from(FastSet::TAG).unwrap_or(0);
@@ -4178,8 +4177,7 @@ impl<'a> Compiler<'a> {
                 // Repeated store to the cached page/tag skips `vt::FAST_STORE`.
                 self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::HOST);
                 self.asm.mov_rm(Reg::Rax, Reg::Rsp, PARKED);
-                self.asm.mov_ri(Reg::Rcx, !PAGE_MASK);
-                self.asm.alu_rr(Alu::And, Reg::Rax, Reg::Rcx);
+                self.asm.alu_ri(Alu::And, Reg::Rax, (!PAGE_MASK) as i64 as i32);
                 self.asm.alu_rm(Alu::Cmp, Reg::Rax, Reg::Rsi, last_vpage_off);
                 let miss_page = self.asm.jcc(Cc::Ne);
                 self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::ST_TAG);
