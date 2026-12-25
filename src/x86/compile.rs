@@ -1398,6 +1398,12 @@ struct Compiler<'a> {
     fall: Option<Fixup>,
     /// Each load's place among its guest instruction's loads, from zero.
     load_index: Vec<u8>,
+    /// The slots this block reads through [`Opcode::GET_SLOT`]. A linked
+    /// round only has to publish these into the host's array before going
+    /// back to the chain entry: they are the only slots the next round's
+    /// generated code reads from `Ctx::slots`, and the slow path still
+    /// publishes the whole exit boundary when the link is not taken.
+    entry_slots: Vec<u16>,
     /// The host's tick cells, where it published them: a flush is then made
     /// in place ([`Compiler::flush_in_place`]).
     ticks: Option<TickCells>,
@@ -1587,6 +1593,14 @@ impl<'a> Compiler<'a> {
                 )
             }
         };
+        let mut entry_slots: Vec<u16> = block
+            .insts()
+            .iter()
+            .filter(|i| i.op == Opcode::GET_SLOT)
+            .map(|i| (i.aux & 0xffff) as u16)
+            .collect();
+        entry_slots.sort_unstable();
+        entry_slots.dedup();
         Ok(Compiler {
             block,
             asm: Asm::new(),
@@ -1607,6 +1621,7 @@ impl<'a> Compiler<'a> {
             link: None,
             fall: None,
             load_index,
+            entry_slots,
             ticks: None,
             ticked: false,
             stubs: Vec::new(),
@@ -1780,6 +1795,16 @@ impl<'a> Compiler<'a> {
     /// pad first, with the boundary it stopped at unpublished, and the
     /// run-time publishes that one.
     fn publish_exit(&mut self, at: usize) -> bool {
+        self.publish_exit_only(at, None)
+    }
+
+    /// [`Compiler::publish_exit`] for a self-link's fast path: the exit
+    /// boundary is stored as the one the block has, but only the slots named
+    /// by `only` — the slots the next round reads from the host's array. The
+    /// rest stay in their temporary frame cells, and the slow path
+    /// (`Compiler::flush` plus the terminator's own `publish_exit`) stores
+    /// them when the link is not taken. Passing `None` stores every slot.
+    fn publish_exit_only(&mut self, at: usize, only: Option<&[u16]>) -> bool {
         let Exits::Stored { slots: limit } = self.exit_policy else {
             return false;
         };
@@ -1805,10 +1830,14 @@ impl<'a> Compiler<'a> {
         }) {
             return false;
         }
-        if !record.live.is_empty() {
+        let publish = |slot: u16| only.is_none_or(|set| set.binary_search(&slot).is_ok());
+        if record.live.iter().any(|&(slot, _)| publish(slot.0)) {
             self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::SLOTS);
         }
         for &(slot, temp) in &record.live {
+            if !publish(slot.0) {
+                continue;
+            }
             // The frame cell rather than `load_temp`: see the third condition.
             self.asm.mov_rm(Reg::Rax, Reg::R12, Self::frame(temp));
             self.asm.mov_mr(Reg::Rsi, i32::from(slot.0) * 8, Reg::Rax);
@@ -1945,7 +1974,8 @@ impl<'a> Compiler<'a> {
         self.asm
             .alu_mi(Alu::Add, Reg::Rbx, off::LINKED_INSNS, insns);
         self.bump(off::BLOCKS_RUN);
-        let stored = self.publish_exit(at);
+        let only = self.entry_slots.clone();
+        let stored = self.publish_exit_only(at, Some(&only));
         debug_assert!(stored, "a self-link whose exit is not stored in place");
         let back = self.asm.jmp();
         self.asm.bind_to(back, self.chain as usize);
