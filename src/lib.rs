@@ -161,7 +161,7 @@ mod cache;
 mod dispatch;
 mod fast;
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -171,7 +171,7 @@ mod fast;
 mod jump;
 mod tlb;
 
-#[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "jit-x86")))]
 pub mod x86;
 
@@ -240,7 +240,7 @@ pub mod wasm;
 /// instructions, and `Dispatcher::execute` is on the path of every one of
 /// them. Two implementations that no build can hold at once do not need
 /// dynamic dispatch — they need a name, and this is it.
-#[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"))]
 pub use x86 as host;
 
 #[cfg(all(
@@ -254,7 +254,7 @@ pub use arm64 as host;
 
 pub use cache::{BlockCache, BlockId, CacheStats, CodeRef, DEFAULT_CAPACITY, EXITS};
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),

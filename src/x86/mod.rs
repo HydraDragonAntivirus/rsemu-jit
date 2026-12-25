@@ -83,12 +83,18 @@
 //!
 //! # Where this is not available
 //!
-//! wasm has no writable-then-executable memory (`ROADMAP.md` §11.4), and a
-//! `syscall` instruction means nothing off Linux. So the whole module is
-//! `cfg`-gated to `x86_64` Linux, exactly as `accel` is, and turning the
-//! feature on elsewhere is harmless rather than a build break. §11.4's answer
-//! for the browser is a *wasm* backend emitting a module, which is a different
-//! file and is not this one.
+//! wasm has no writable-then-executable memory (`ROADMAP.md` §11.4). On an
+//! `x86_64` host the module is built on Linux and on Windows: the only host
+//! difference is the three OS calls in [`buf`] — `mmap`/`mprotect`/`munmap`
+//! by raw syscall on Linux, `VirtualAlloc`/`VirtualProtect`/`VirtualFree`
+//! through `kernel32` on Windows — and the emitted code's `extern "sysv64"`
+//! ABI, which Rust provides on both. Nothing else in these four files can
+//! tell the two apart.
+//!
+//! So the module is `cfg`-gated to `x86_64` on Linux or Windows, and turning
+//! the feature on elsewhere is harmless rather than a build break. §11.4's
+//! answer for the browser is a *wasm* backend emitting a module, which is a
+//! different file and is not this one.
 
 pub mod buf;
 pub mod compile;

@@ -232,7 +232,7 @@ fn every_tick_is_charged_whether_the_block_was_cached_or_not() {
 /// A frontend over two blocks that jump to each other, each holding an op
 /// no host backend lowers.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -242,7 +242,7 @@ fn every_tick_is_charged_whether_the_block_was_cached_or_not() {
 struct Refused;
 
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -297,7 +297,7 @@ impl<H: ?Sized> Frontend<H> for Refused {
 /// frontend leans on is the difference between "this op is interpreted"
 /// and "this op is interpreted after a failed compile".
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -332,7 +332,7 @@ fn a_refused_block_is_not_offered_to_the_backend_again() {
 }
 
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -583,7 +583,7 @@ fn a_run_never_leaves_at_an_exit_boundary_because_its_pc_may_be_a_placeholder() 
 
 /// The same, compiled.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -666,7 +666,7 @@ fn a_host_that_says_nothing_is_bounded_by_blocks_exactly_as_before() {
 /// not sure fits produces a different state hash depending on which engine
 /// ran it. Compared rather than asserted — both runs, same programs.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -713,7 +713,7 @@ fn a_compiled_block_leaves_at_exactly_the_boundary_the_interpreter_leaves_at() {
 /// blocks as often as inside one, so the dispatcher's own boundary check
 /// and the backend's have to agree with the interpreter's *together*.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -776,7 +776,7 @@ fn a_raised_exit_flag_stops_within_one_block_however_long_the_block_is() {
 /// That is asserted rather than argued, because "the backend did not change
 /// it" is the kind of claim that stops being true quietly.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -816,7 +816,7 @@ fn a_raised_exit_flag_stops_a_compiled_run_within_one_block_too() {
 // `--features jit` alone, which is the only configuration that has a
 // dispatcher and no backend.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -864,7 +864,7 @@ fn writer(pc: u64, next: u64, store_at: u64) -> Block {
 // `--features jit` alone, which is the only configuration that has a
 // dispatcher and no backend.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -881,7 +881,7 @@ struct Writer {
 // `--features jit` alone, which is the only configuration that has a
 // dispatcher and no backend.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -921,7 +921,7 @@ impl<H: ?Sized> Frontend<H> for Writer {
 /// before a link reached generated code — which is exactly why
 /// [`DispatchStats::linked`] is a separate counter.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -958,7 +958,7 @@ fn a_compiled_chain_past_its_first_block_never_returns_to_this_loop() {
 /// mid-flight and the run stops at the very next boundary, with the guest
 /// standing where the unlinked dispatcher would have left it.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -1033,7 +1033,7 @@ fn a_raised_exit_flag_stops_a_linked_chain_at_the_next_boundary() {
 /// successor is chosen, which is the same order [`Dispatcher::run`] uses
 /// and the reason a link cannot outrun an invalidation.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -1080,7 +1080,7 @@ fn a_block_that_writes_into_its_successors_page_is_not_linked_to_it() {
 /// — and leave the cache with no link pointing at a reused slot, which is
 /// what a predecessor wrongly kept would eventually produce.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -1156,7 +1156,7 @@ fn a_block_that_writes_into_its_own_page_is_never_a_links_predecessor() {
 /// What a chain then reads the successor's PC out of is that slot — so a
 /// link that followed a stale one would go to the wrong block, and the
 /// run would not agree with the interpreter about where it stopped.
-#[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"))]
 #[test]
 fn a_chain_whose_exits_store_their_own_slots_goes_where_the_interpreter_goes() {
     /// [`Host`], with its slots offered for writing, counting the writes
@@ -1251,7 +1251,7 @@ fn a_chain_whose_exits_store_their_own_slots_goes_where_the_interpreter_goes() {
 /// so: the run still agrees with the interpreter, block for block and tick
 /// for tick, with the buffer resetting throughout.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -1517,7 +1517,7 @@ fn a_key_change_is_a_different_translation_at_the_same_pc() {
 /// thing each asserts is that the table was really used, since a run in
 /// which nothing jumped agrees with itself for free.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),

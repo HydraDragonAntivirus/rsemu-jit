@@ -169,7 +169,7 @@ use rsemu_core::sched::ExitFlag;
 use rsemu_ir::{Block, Fault, Interp, IrHost, Opcode, Outcome, RegSlot};
 
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -179,7 +179,7 @@ use rsemu_ir::{Block, Fault, Interp, IrHost, Opcode, Outcome, RegSlot};
 use ::core::marker::PhantomData;
 
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -188,7 +188,7 @@ use ::core::marker::PhantomData;
 ))]
 use crate::cache::CodeRef;
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -197,7 +197,7 @@ use crate::cache::CodeRef;
 ))]
 use crate::host::{Engine, Linkage};
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -563,7 +563,7 @@ struct Ran {
 /// linked to — the chain stops there, and the loop, which may do all three,
 /// enters it the ordinary way.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -608,7 +608,7 @@ pub struct Chain<'a, F: ?Sized, H: ?Sized> {
 
 /// What [`Chain::step`] answers.
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -631,7 +631,7 @@ pub enum Step {
 }
 
 #[cfg(any(
-    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
     all(
         feature = "jit-arm64",
         any(target_os = "linux", target_os = "macos"),
@@ -922,7 +922,7 @@ pub struct Dispatcher {
     /// `None` is the whole of the portable path: every block is interpreted,
     /// which is what `no_std`, wasm and any host without a backend do.
     #[cfg(any(
-        all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+        all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
         all(
             feature = "jit-arm64",
             any(target_os = "linux", target_os = "macos"),
@@ -962,7 +962,7 @@ impl Dispatcher {
             cache,
             interp: Interp::new(),
             #[cfg(any(
-                all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+                all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
                 all(
                     feature = "jit-arm64",
                     any(target_os = "linux", target_os = "macos"),
@@ -986,7 +986,7 @@ impl Dispatcher {
     /// both differential harnesses check. So this is a speed knob and never a
     /// semantic one.
     #[cfg(any(
-        all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+        all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
         all(
             feature = "jit-arm64",
             any(target_os = "linux", target_os = "macos"),
@@ -1004,7 +1004,7 @@ impl Dispatcher {
 
     /// The host code generator, if this dispatcher has one.
     #[cfg(any(
-        all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+        all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
         all(
             feature = "jit-arm64",
             any(target_os = "linux", target_os = "macos"),
@@ -1036,7 +1036,7 @@ impl Dispatcher {
     #[must_use]
     pub fn with_wasm(mut self, engine: crate::wasm::Engine) -> Dispatcher {
         #[cfg(any(
-            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
             all(
                 feature = "jit-arm64",
                 any(target_os = "linux", target_os = "macos"),
@@ -1356,7 +1356,7 @@ impl Dispatcher {
         H: IrHost + StoreLog + FastMem,
     {
         #[cfg(any(
-            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
             all(
                 feature = "jit-arm64",
                 any(target_os = "linux", target_os = "macos"),
@@ -1544,7 +1544,7 @@ impl Dispatcher {
             }
         }
         #[cfg(not(any(
-            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"),
             all(
                 feature = "jit-arm64",
                 any(target_os = "linux", target_os = "macos"),

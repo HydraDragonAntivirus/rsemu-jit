@@ -160,7 +160,7 @@ fn every_bus_error_survives_the_round_trip() {
 /// runner nobody was looking at. It only runs on an x86-64 Linux host with
 /// `jit-x86` on — which is most of this project's CI — and the day the
 /// pair is hoisted into one shared file it should be deleted, not kept.
-#[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"))]
 #[test]
 fn the_two_backends_agree_about_where_every_context_field_lives() {
     use crate::x86::rt::off as x86;
@@ -444,7 +444,7 @@ fn a_range_taken_whole_leaves_what_walking_it_leaves() {
 }
 
 /// And about what each status code means.
-#[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit-x86", any(target_os = "linux", windows), target_arch = "x86_64"))]
 #[test]
 fn the_two_backends_agree_about_every_status_code() {
     use crate::x86::rt::status as x86;

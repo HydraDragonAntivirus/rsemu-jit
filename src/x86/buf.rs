@@ -65,6 +65,130 @@
 #[cfg(test)]
 use alloc::vec::Vec;
 
+// ---------------------------------------------------------------------------
+// The three OS calls this file needs, once per host.
+//
+// Only these three differ between hosts: creating the mapping, flipping a
+// window's protection, and freeing it. Everything above them — the window
+// bookkeeping, `push`, `entry`, `reset` — is host-independent and is what the
+// rest of this file is.
+// ---------------------------------------------------------------------------
+
+#[cfg(not(windows))]
+mod os {
+    use super::{failed, syscall6, SYS_MMAP, SYS_MUNMAP, SYS_MPROTECT};
+    use super::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
+
+    /// Map `len` bytes readable and executable, or `None`.
+    pub(super) unsafe fn map_rx(len: u64) -> Option<u64> {
+        let ret = unsafe {
+            syscall6(
+                SYS_MMAP,
+                0,
+                len,
+                PROT_READ | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1i64 as u64,
+                0,
+            )
+        };
+        (!failed(ret)).then_some(ret as u64)
+    }
+
+    /// Set `[addr, addr + len)` to read-write (`write`) or read-execute.
+    pub(super) unsafe fn protect(addr: u64, len: u64, write: bool) -> bool {
+        let bits = if write {
+            PROT_READ | PROT_WRITE
+        } else {
+            PROT_READ | PROT_EXEC
+        };
+        !failed(unsafe { syscall6(SYS_MPROTECT, addr, len, bits, 0, 0, 0) })
+    }
+
+    /// Give the mapping back.
+    pub(super) unsafe fn unmap(addr: u64, len: u64) {
+        let _ = unsafe { syscall6(SYS_MUNMAP, addr, len, 0, 0, 0, 0) };
+    }
+}
+
+/// The same three calls on Windows, through `kernel32` and no other crate.
+///
+/// `VirtualAlloc` is asked for `MEM_RESERVE | MEM_COMMIT` with
+/// `PAGE_EXECUTE_READ` — the mapping is executable from birth and, exactly as
+/// on the other host, is only ever writable in one page-aligned window at a
+/// time. `VirtualProtect` is the `mprotect`, and it likewise rounds to pages
+/// and refuses a range that is not committed. `VirtualFree` with
+/// `MEM_RELEASE` is the `munmap`; the length must be zero for that flavour.
+#[cfg(windows)]
+mod os {
+    use ::core::ffi::c_void;
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(
+            addr: *mut c_void,
+            size: usize,
+            kind: u32,
+            protect: u32,
+        ) -> *mut c_void;
+        fn VirtualProtect(
+            addr: *mut c_void,
+            size: usize,
+            new: u32,
+            old: *mut u32,
+        ) -> i32;
+        fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
+    }
+
+    /// Map `len` bytes readable and executable, or `None`.
+    pub(super) unsafe fn map_rx(len: u64) -> Option<u64> {
+        // SAFETY: a null address lets the system choose the base, so no
+        // existing allocation is replaced; `len` is a non-zero multiple of
+        // the page size; the region returned is owned by the `CodeBuf` built
+        // from it and released in its `Drop`.
+        let p = unsafe {
+            VirtualAlloc(
+                ::core::ptr::null_mut(),
+                len as usize,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_EXECUTE_READ,
+            )
+        };
+        (!p.is_null()).then_some(p as u64)
+    }
+
+    /// Set `[addr, addr + len)` to read-write (`write`) or read-execute.
+    pub(super) unsafe fn protect(addr: u64, len: u64, write: bool) -> bool {
+        let mut old: u32 = 0;
+        let want = if write {
+            PAGE_READWRITE
+        } else {
+            PAGE_EXECUTE_READ
+        };
+        // SAFETY: `addr` is inside a live mapping this value owns, `len` is a
+        // page-aligned range within it, and `old` is a live local that the
+        // call only writes.
+        let ok = unsafe { VirtualProtect(addr as *mut c_void, len as usize, want, &mut old) };
+        ok != 0
+    }
+
+    /// Give the mapping back.
+    pub(super) unsafe fn unmap(addr: u64, len: u64) {
+        let _ = len;
+        // SAFETY: `addr` is exactly what `VirtualAlloc` returned and has not
+        // been released before; `MEM_RELEASE` requires a zero size.
+        unsafe {
+            let _ = VirtualFree(addr as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+}
+
 /// The default code buffer: one mebibyte.
 ///
 /// A block compiles to about a kilobyte — 949 bytes, averaged over 59 269
@@ -76,14 +200,22 @@ use alloc::vec::Vec;
 /// `cpu::riscv::engine` asks for 256 MiB and says why.
 pub const DEFAULT_CAPACITY: u64 = 1 << 20;
 
+#[cfg(not(windows))]
 const SYS_MMAP: u64 = 9;
+#[cfg(not(windows))]
 const SYS_MPROTECT: u64 = 10;
+#[cfg(not(windows))]
 const SYS_MUNMAP: u64 = 11;
 
+#[cfg(not(windows))]
 const PROT_READ: u64 = 0x1;
+#[cfg(not(windows))]
 const PROT_WRITE: u64 = 0x2;
+#[cfg(not(windows))]
 const PROT_EXEC: u64 = 0x4;
+#[cfg(not(windows))]
 const MAP_PRIVATE: u64 = 0x02;
+#[cfg(not(windows))]
 const MAP_ANONYMOUS: u64 = 0x20;
 
 /// The host page size this module assumes.
@@ -107,6 +239,7 @@ const PAGE: u64 = 4096;
 /// arguments. Nothing here can check any of it; the four callers below are
 /// each a wrapper that establishes exactly what one entry point needs, which
 /// is why this function is private.
+#[cfg(not(windows))]
 #[inline]
 unsafe fn syscall6(n: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
     let ret: i64;
@@ -140,6 +273,7 @@ unsafe fn syscall6(n: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64)
 /// The kernel returns `-errno` in the last page's worth of values and anything
 /// else is success — the same test every libc's syscall stub makes, and the
 /// reason `mmap` can return an address whose signed value is negative.
+#[cfg(not(windows))]
 #[inline]
 fn failed(ret: i64) -> bool {
     (-4095..0).contains(&ret)
@@ -189,28 +323,13 @@ impl CodeBuf {
     #[must_use]
     pub fn new(len: u64) -> Option<CodeBuf> {
         let len = len.max(PAGE).next_multiple_of(PAGE);
-        // SAFETY: a null hint lets the kernel choose the address, so no
-        // existing mapping of this process can be replaced. `len` is a
-        // non-zero multiple of the page size. The descriptor is -1 and the
-        // offset 0, which is what `MAP_ANONYMOUS` requires. `mmap`
-        // dereferences nothing, and the region it returns is owned by the
-        // `CodeBuf` built from it and unmapped in its `Drop`.
-        let ret = unsafe {
-            syscall6(
-                SYS_MMAP,
-                0,
-                len,
-                PROT_READ | PROT_EXEC,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1i64 as u64,
-                0,
-            )
-        };
-        if failed(ret) {
-            return None;
-        }
+        // SAFETY: `os::map_rx` maps a fresh, non-zero, page-aligned length
+        // readable and executable, chosen by the host so no existing mapping
+        // of this process can be replaced; the region it returns is owned by
+        // the `CodeBuf` built from it and released in its `Drop`.
+        let addr = unsafe { os::map_rx(len) }?;
         Some(CodeBuf {
-            addr: ret as u64,
+            addr,
             len,
             used: 0,
             open: None,
@@ -389,29 +508,25 @@ impl CodeBuf {
 
     /// `mprotect` the byte range `[lo, hi)` of the mapping to `want`.
     fn protect(&mut self, lo: u64, hi: u64, want: Prot) -> Option<()> {
-        let bits = match want {
-            Prot::Write => PROT_READ | PROT_WRITE,
-            Prot::Exec => PROT_READ | PROT_EXEC,
+        let write = match want {
+            Prot::Write => true,
+            Prot::Exec => false,
         };
-        debug_assert!(
-            bits & PROT_WRITE == 0 || bits & PROT_EXEC == 0,
-            "W^X: no page of the code buffer is writable and executable at once"
-        );
+        // `Prot` has exactly two variants and each names one of the two
+        // protections, so W^X is structural here: no call can ask for both.
         debug_assert!(
             lo.is_multiple_of(PAGE) && hi.is_multiple_of(PAGE) && lo < hi && hi <= self.len,
             "a window is a page-aligned range inside the mapping"
         );
-        // SAFETY: `addr` is exactly what a successful `mmap` in this module
+        // SAFETY: `self.addr` is exactly what a successful mapping in `os`
         // returned and names a live mapping this value owns; `lo` and `hi` are
         // page-aligned offsets inside it, so `addr + lo` is page-aligned and
-        // `hi - lo` bytes from there stay inside the mapping; `bits` is one of
-        // the two constants immediately above. `mprotect` dereferences
-        // nothing. No borrow of the mapping's contents outlives this call: the
-        // only thing that escapes is an `Entry` from `entry`, which borrows
-        // `&mut self`, so no caller can hold one across a flip back to
-        // writable.
-        let ret = unsafe { syscall6(SYS_MPROTECT, self.addr + lo, hi - lo, bits, 0, 0, 0) };
-        if failed(ret) {
+        // `hi - lo` bytes from there stay inside the mapping; `write` selects
+        // one of the two protections and never both. No borrow of the
+        // mapping's contents outlives this call: the only thing that escapes
+        // is an `Entry` from `entry`, which borrows `&mut self`, so no caller
+        // can hold one across a flip back to writable.
+        if !unsafe { os::protect(self.addr + lo, hi - lo, write) } {
             return None;
         }
         self.flips += 1;
@@ -429,13 +544,13 @@ pub type Entry = unsafe extern "sysv64" fn(*mut ::core::ffi::c_void) -> u64;
 
 impl Drop for CodeBuf {
     fn drop(&mut self) {
-        // SAFETY: `addr`/`len` are exactly what a successful `mmap` in this
-        // module returned and have never been handed to `munmap` before —
-        // `CodeBuf` is not `Copy` and offers no way to unmap early. The only
-        // things that escape are `Entry` function pointers from `entry`, which
-        // borrow `&mut self` and so cannot outlive this drop.
+        // SAFETY: `addr`/`len` are exactly what a successful mapping in `os`
+        // returned and have never been released before — `CodeBuf` is not
+        // `Copy` and offers no way to unmap early. The only things that
+        // escape are `Entry` function pointers from `entry`, which borrow
+        // `&mut self` and so cannot outlive this drop.
         unsafe {
-            let _ = syscall6(SYS_MUNMAP, self.addr, self.len, 0, 0, 0, 0);
+            os::unmap(self.addr, self.len);
         }
     }
 }
