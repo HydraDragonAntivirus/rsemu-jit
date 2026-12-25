@@ -2152,12 +2152,24 @@ impl<'a> Compiler<'a> {
             self.asm.mov_rm(r, Reg::Rsi, i32::from(slot) * 8);
         }
 
-        // Closed-form O(1) trip count when the only loop-carried slot is a
-        // monotonic `iv += step` (`step >= 1`) exited by unsigned `iv_next >= limit`.
-        if exit_pairs.len() == 1
+        // Closed-form O(1) trip count when the only mutated loop-carried slot
+        // is a monotonic `iv += step` (`step >= 1`) exited by unsigned
+        // `iv_next >= limit`. Unchanged slots (`slot = GET_SLOT(slot)`) are
+        // invariant and ignored.
+        let is_identity_slot = |slot: u16, t: Temp| -> bool {
+            def_of.get(t.index()).copied().flatten().is_some_and(|li| {
+                insts[li].op == Opcode::GET_SLOT && (insts[li].aux & 0xffff) as u16 == slot
+            })
+        };
+        let mutated_pairs: Vec<(u16, Temp)> = exit_pairs
+            .iter()
+            .copied()
+            .filter(|&(slot, temp)| !is_identity_slot(slot, temp))
+            .collect();
+        if mutated_pairs.len() == 1
             && let Some((a, b, Cc::Ae, _)) = folded_br
         {
-            let (iv_slot, iv_next) = exit_pairs[0];
+            let (iv_slot, iv_next) = mutated_pairs[0];
             let iv_def = def_of.get(iv_next.index()).copied().flatten();
             let iv_info = iv_def.and_then(|di| {
                 let dinst = &insts[di];
@@ -2199,8 +2211,14 @@ impl<'a> Compiler<'a> {
                         .copied()
                         .flatten()
                         .is_some_and(|li| {
-                            insts[li].op == Opcode::GET_SLOT
-                                && !written_slot((insts[li].aux & 0xffff) as u16)
+                            if insts[li].op != Opcode::GET_SLOT {
+                                return false;
+                            }
+                            let bslot = (insts[li].aux & 0xffff) as u16;
+                            !written_slot(bslot)
+                                || exit_pairs
+                                    .iter()
+                                    .any(|&(s, t)| s == bslot && is_identity_slot(s, t))
                         }));
             if let Some(step) = iv_info
                 && bound_ok
