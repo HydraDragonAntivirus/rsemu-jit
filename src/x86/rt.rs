@@ -550,8 +550,11 @@ pub struct Vtable {
     /// count, the operands in [`Ctx::helper_args`] and the results to
     /// [`Ctx::helper_out`]. Returns zero, or non-zero when the helper failed.
     pub helper: unsafe extern "sysv64" fn(*mut c_void, u64, u64) -> u64,
-    /// [`FastMem::link_room`], stored in [`Ctx::link_room`] and returned.
-    pub link: unsafe extern "sysv64" fn(*mut c_void) -> u64,
+    /// Compute how many direct self-link rounds may run for a round costing
+    /// `ticks` (min of chain budget and host room), stored in both
+    /// [`Ctx::link_budget`] (initial count) and [`Ctx::link_room`] (live
+    /// countdown), and returned.
+    pub link: unsafe extern "sysv64" fn(*mut c_void, u64) -> u64,
     /// Hand the host the runs [`Ctx::owed`] counts, the second argument
     /// naming the summary of a conditional back edge's exit flush, or zero
     /// where a round is the one flush summarised at event zero.
@@ -845,10 +848,13 @@ unsafe extern "sysv64" fn hand_over_thunk<H: IrHost + FastMem>(raw: *mut c_void,
 /// at `lo`: each round then made two flushes, the branch's over the body
 /// and the exit's over the taken side, and is handed over as both.
 fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], second: u64) {
-    let owed = ::core::mem::take(&mut c.owed);
-    if owed == 0 {
+    let owed = if c.link_room < c.link_budget {
+        let n = c.link_budget - c.link_room;
+        c.link_budget = c.link_room;
+        n
+    } else {
         return;
-    }
+    };
     let Some(body) = summarised(block, all, 0) else {
         return;
     };
@@ -947,15 +953,14 @@ fn summarised<'b>(block: &'b Block, all: &[Event], lo: u64) -> Option<Stretch<'b
 /// [`Ctx::link_room`]; the room is returned. Asked by a block's first round
 /// after a chained entry, so an entry into a block with no link pays
 /// nothing for it but the store that marks the room unasked.
-unsafe extern "sysv64" fn link_thunk<F, H>(raw: *mut c_void) -> u64
+unsafe extern "sysv64" fn link_thunk<F, H>(raw: *mut c_void, ticks: u64) -> u64
 where
     F: Frontend<H> + ?Sized,
     H: IrHost + StoreLog + FastMem,
 {
     // SAFETY: as `chain_thunk`: `raw` is the live context, `c.host` its
     // host and `c.chain_ctl` the `Ctl` naming the `&mut Chain` the same call
-    // was given, three
-    // distinct objects.
+    // was given, three distinct objects.
     unsafe {
         let c = ctx(raw);
         let ctl = &*c.chain_ctl.cast::<Ctl>();
@@ -972,24 +977,32 @@ where
         } else {
             0
         };
-        c.link_budget = budget;
-        c.link_room = room;
-        room
+        let by_room = if ticks == 0 {
+            if room != 0 { budget } else { 0 }
+        } else {
+            room.saturating_sub(1) / ticks
+        };
+        let rounds = budget.min(by_room);
+        c.link_budget = rounds;
+        c.link_room = rounds;
+        rounds
     }
 }
 
 /// [`Vtable::link`] outside a chain, which has no links: never asked, since
 /// [`Ctx::link_room`] is zero there rather than unasked.
-unsafe extern "sysv64" fn no_link_thunk(raw: *mut c_void) -> u64 {
+unsafe extern "sysv64" fn no_link_thunk(raw: *mut c_void, _ticks: u64) -> u64 {
     // SAFETY: `raw` is the live context, as for every thunk.
     unsafe {
-        ctx(raw).link_room = 0;
+        let c = ctx(raw);
+        c.link_budget = 0;
+        c.link_room = 0;
     }
     0
 }
 
 /// The thunk that answers [`Vtable::link`] under a chain.
-pub type LinkFn = unsafe extern "sysv64" fn(*mut c_void) -> u64;
+pub type LinkFn = unsafe extern "sysv64" fn(*mut c_void, u64) -> u64;
 
 /// The event-by-event replay: every range a host is not handed whole.
 ///
@@ -1275,7 +1288,10 @@ where
         // The rounds a direct self-link took, which are steps this chain did
         // not make; their runs were handed over by the flush at this
         // block's exit, which every way out of it passes first.
-        debug_assert_eq!(c.owed, 0, "a block left with runs it never handed over");
+        debug_assert!(
+            c.link_room >= c.link_budget,
+            "a block left with runs it never handed over"
+        );
         if c.linked != 0 {
             chain.linked(
                 ::core::mem::take(&mut c.linked),

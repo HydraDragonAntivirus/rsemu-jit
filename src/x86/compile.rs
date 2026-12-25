@@ -1842,7 +1842,9 @@ impl<'a> Compiler<'a> {
             self.asm.mov_mr(Reg::Rsi, i32::from(slot.0) * 8, Reg::Rax);
             self.stored = self.stored.max(u32::from(slot.0) + 1);
         }
-        self.asm.mov_mi(Reg::Rbx, off::PUBLISHED, 1);
+        if only.is_none() {
+            self.asm.mov_mi(Reg::Rbx, off::PUBLISHED, 1);
+        }
         true
     }
 
@@ -1945,38 +1947,26 @@ impl<'a> Compiler<'a> {
     /// ahead of the exit's.
     fn link(&mut self, link: Link) {
         let at = link.at;
-        let ticks = i32::try_from(link.ticks).unwrap_or(i32::MAX);
-        let mut slow = Vec::new();
+        let ticks = u32::try_from(link.ticks).unwrap_or(u32::MAX);
         self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::LINK_ROOM);
-        // Not asked yet in this entry: ask. A call where the exit's flush is
-        // one anyway, so the allocator has kept nothing in a volatile
-        // register across this point.
+        // Not asked yet in this entry: ask `vt::LINK(ctx, ticks)` which stores
+        // the exact remaining round count in both `LINK_BUDGET` and `LINK_ROOM`.
         self.asm.alu_ri(Alu::Cmp, Reg::Rax, -1);
         let asked = self.asm.jcc(Cc::Ne);
         self.ctx_to_rdi();
+        self.asm.mov_ri32(Reg::Rsi, ticks);
         self.call(vt::LINK);
         self.asm.bind(asked);
-        // More room than the round charges: its run would have been taken
-        // whole, and the allowance is not spent at the boundary the round
-        // goes back through.
-        self.asm.alu_ri(Alu::Cmp, Reg::Rax, ticks);
-        slow.push(self.asm.jcc(Cc::Be));
-        self.asm.alu_mi(Alu::Cmp, Reg::Rbx, off::LINK_BUDGET, 0);
-        slow.push(self.asm.jcc(Cc::E));
-        self.asm.alu_ri(Alu::Sub, Reg::Rax, ticks);
+        self.asm.test_rr(Reg::Rax, Reg::Rax);
+        let slow = self.asm.jcc(Cc::E);
+        self.asm.alu_ri(Alu::Sub, Reg::Rax, 1);
         self.asm.mov_mr(Reg::Rbx, off::LINK_ROOM, Reg::Rax);
-        self.asm.alu_mi(Alu::Sub, Reg::Rbx, off::LINK_BUDGET, 1);
-        // `hand_over` derives `LINKED`, `LINKED_INSNS` and `BLOCKS_RUN` from
-        // `OWED` once when the loop exits, saving three RMWs per round.
-        self.bump(off::OWED);
         let only = self.entry_slots.clone();
         let stored = self.publish_exit_only(at, Some(&only));
         debug_assert!(stored, "a self-link whose exit is not stored in place");
         let back = self.asm.jmp();
         self.asm.bind_to(back, self.chain as usize);
-        for f in slow {
-            self.asm.bind(f);
-        }
+        self.asm.bind(slow);
         // Not taken: the rounds that were are the host's before this one,
         // which the flushes that follow hand over.
         self.hand_over(link);
@@ -1988,8 +1978,9 @@ impl<'a> Compiler<'a> {
     /// Hand the host the rounds a self-link owes it, if any: ahead of the
     /// first flush on every way out of the loop.
     fn hand_over(&mut self, link: Link) {
-        self.asm.alu_mi(Alu::Cmp, Reg::Rbx, off::OWED, 0);
-        let none = self.asm.jcc(Cc::E);
+        self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::LINK_ROOM);
+        self.asm.alu_rm(Alu::Cmp, Reg::Rax, Reg::Rbx, off::LINK_BUDGET);
+        let none = self.asm.jcc(Cc::Ae);
         self.ctx_to_rdi();
         let second = link.cond.map_or(0, |c| c.exit_head);
         self.asm.mov_ri32(Reg::Rsi, second);
