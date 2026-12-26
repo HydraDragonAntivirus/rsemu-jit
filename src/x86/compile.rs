@@ -2116,6 +2116,28 @@ impl<'a> Compiler<'a> {
             }
         }
 
+        // The loop runs the body only, so everything the back edge carries has
+        // to come from the body or be a constant.
+        if exit_pairs.iter().any(|&(_, t)| {
+            def_of.get(t.index()).copied().flatten().is_none()
+                && self.consts.get(t.index()).copied().flatten().is_none()
+        }) {
+            return false;
+        }
+        // A probe that misses abandons the round and the full body runs it
+        // again from its start. A store already made would be made twice, and
+        // a load ahead of it would read what it wrote.
+        let mut stored_already = false;
+        for (inst, &k) in insts[..br].iter().zip(&keep) {
+            if !k || !matches!(inst.op, Opcode::LD | Opcode::ST) {
+                continue;
+            }
+            if stored_already {
+                return false;
+            }
+            stored_already = inst.op == Opcode::ST;
+        }
+
         let mut invariant_slots: Vec<u16> = Vec::new();
         let mut need_temps: Vec<Temp> = Vec::new();
 
@@ -2496,9 +2518,10 @@ impl<'a> Compiler<'a> {
                         }
                         Opcode::EXT_Z | Opcode::TRUNC => {
                             let sr = get_reg(&mut self.asm, Reg::Rax, srcs[0]);
-                            if inst.ty == Type::I32 {
+                            let to = self.block.type_of(dst).unwrap_or(inst.ty);
+                            if to == Type::I32 {
                                 self.asm.mov_rr32(dreg, sr);
-                            } else if inst.ty == Type::I1 {
+                            } else if to == Type::I1 {
                                 if sr != dreg {
                                     self.asm.mov_rr(dreg, sr);
                                 }
@@ -2551,12 +2574,37 @@ impl<'a> Compiler<'a> {
             self.asm.jcc(cc)
         };
 
+        // The back edge's moves happen **at once** as far as the guest is
+        // concerned (`a, b = b, a`), so a register is written only after
+        // everything that still reads it has, and a cycle goes through `rax`.
+        let mut moves: Vec<(Reg, Reg)> = Vec::new();
+        let mut loads: Vec<(Reg, u64)> = Vec::new();
         for &(slot, temp) in &exit_pairs {
-            let dst_r = find_slot_reg(slot);
-            let src_r = get_reg(&mut self.asm, Reg::Rax, temp);
-            if dst_r != src_r {
-                self.asm.mov_rr(dst_r, src_r);
+            let dst = find_slot_reg(slot);
+            match temp_reg.get(temp.index()).copied().flatten() {
+                Some(src) if src != dst => moves.push((dst, src)),
+                Some(_) => {}
+                None => loads.push((dst, consts[temp.index()].expect("checked above"))),
             }
+        }
+        while let Some(&(first, _)) = moves.first() {
+            let free = moves
+                .iter()
+                .position(|&(dst, _)| moves.iter().all(|&(_, src)| src != dst));
+            if let Some(k) = free {
+                let (dst, src) = moves.swap_remove(k);
+                self.asm.mov_rr(dst, src);
+            } else {
+                self.asm.mov_rr(Reg::Rax, first);
+                for m in &mut moves {
+                    if m.1 == first {
+                        m.1 = Reg::Rax;
+                    }
+                }
+            }
+        }
+        for (dst, value) in loads {
+            self.asm.mov_ri(dst, value);
         }
         self.asm.alu_ri(Alu::Sub, Reg::Rdi, 1);
         let back = self.asm.jcc(Cc::Ne);
@@ -2590,6 +2638,7 @@ impl<'a> Compiler<'a> {
             let packed = (u64::from(hi) << 32) | u64::from(cond.exit_head);
             self.asm.mov_ri(Reg::Rsi, packed);
             self.call(vt::HAND_OVER);
+            self.no_more_rounds();
             to_end.push(self.asm.jmp());
         }
         if !entry_bail.is_empty() {
@@ -2601,6 +2650,7 @@ impl<'a> Compiler<'a> {
             let packed = (u64::from(hi) << 32) | u64::from(cond.exit_head);
             self.asm.mov_ri(Reg::Rsi, packed);
             self.call(vt::HAND_OVER);
+            self.no_more_rounds();
             to_end.push(self.asm.jmp());
         }
         let end = self.asm.here();
@@ -2631,10 +2681,12 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn fast_mem_clocks(&self) -> Option<u64> {
-        self.fast_load
-            .map(|(c, _)| c)
-            .or_else(|| self.fast_store.map(|(c, ..)| c))
+    fn fast_mem_clocks(&self, op: Opcode) -> Option<u64> {
+        match op {
+            Opcode::LD => self.fast_load.map(|(c, _)| c),
+            Opcode::ST => self.fast_store.map(|(c, ..)| c),
+            _ => None,
+        }
     }
 
     fn self_link(&self) -> Option<Link> {
@@ -2682,7 +2734,7 @@ impl<'a> Compiler<'a> {
                 if !self.fast_mem_ok(inst) {
                     return None;
                 }
-                if let Some(clocks) = self.fast_mem_clocks() {
+                if let Some(clocks) = self.fast_mem_clocks(inst.op) {
                     access_ticks = access_ticks.and_then(|t| t.checked_add(clocks));
                 }
             } else if (calls_inside(inst.op) && !pure) || inst.op == Opcode::FENCE {
@@ -2716,7 +2768,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let access_ticks = u32::try_from(access_ticks?).ok()?;
-        let ticks = round_ticks.checked_add(access_ticks)?;;
+        let ticks = round_ticks.checked_add(access_ticks)?;
         let Some(br) = branch else {
             if self.plan.at[..at]
                 .iter()
@@ -2787,6 +2839,14 @@ impl<'a> Compiler<'a> {
         if let Some(cond) = link.cond {
             self.flush(cond.body.0, cond.body.1);
         }
+    }
+
+    /// End this entry's linking. A fast loop that bailed out has the full
+    /// body flush region by region, so that round must not also be owed
+    /// whole by [`Compiler::link`].
+    fn no_more_rounds(&mut self) {
+        self.asm.mov_mi(Reg::Rbx, off::LINK_ROOM, 0);
+        self.asm.mov_mi(Reg::Rbx, off::LINK_BUDGET, 0);
     }
 
     /// Hand the host the rounds a self-link owes it, if any: ahead of the
@@ -4177,16 +4237,14 @@ impl<'a> Compiler<'a> {
         // index = (addr >> 12) & mask, scaled by the entry stride
         self.asm.mov_rr(Reg::Rcx, Reg::Rax);
         self.asm.shift_ri(Shift::Shr, Reg::Rcx, 12);
-        self.asm.mov_rm(Reg::Rdx, Reg::Rbx, mask);
-        self.asm.alu_rr(Alu::And, Reg::Rcx, Reg::Rdx);
+        self.asm.alu_rm(Alu::And, Reg::Rcx, Reg::Rbx, mask);
         self.asm
             .shift_ri(Shift::Shl, Reg::Rcx, FastSet::STRIDE.trailing_zeros() as u8);
         self.asm.alu_rr(Alu::Add, Reg::Rcx, Reg::Rsi);
         // tag = (addr & !PAGE_MASK) | context | valid
         self.asm.mov_rr(Reg::Rdx, Reg::Rax);
         self.asm.alu_ri(Alu::And, Reg::Rdx, (!PAGE_MASK) as i64 as i32);
-        self.asm.mov_rm(Reg::Rsi, Reg::Rbx, tag_bits);
-        self.asm.alu_rr(Alu::Or, Reg::Rdx, Reg::Rsi);
+        self.asm.alu_rm(Alu::Or, Reg::Rdx, Reg::Rbx, tag_bits);
         let tag = i32::try_from(FastSet::TAG).unwrap_or(0);
         self.asm.alu_rm(Alu::Cmp, Reg::Rdx, Reg::Rcx, tag);
         slow.push(self.asm.jcc(Cc::Ne));

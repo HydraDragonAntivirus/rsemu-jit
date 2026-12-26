@@ -1840,6 +1840,16 @@ impl Engine {
             (Some(new), Some(held)) if new != held => None,
             (cells, _) => cells,
         };
+        // As for the cells: one buffer, one fast plan of each kind. A block
+        // compiled against another would be run with offsets it was not.
+        let fast_load = match (self.fast_load, self.fast_loaded_plan) {
+            (Some(new), Some(held)) if new != held => None,
+            (plan, _) => plan.filter(|_| cells.is_some()),
+        };
+        let fast_store = match (self.fast_store, self.fast_stored_plan) {
+            (Some(new), Some(held)) if new != held => None,
+            (plan, _) => plan.filter(|_| cells.is_some()),
+        };
         let compiled = match compile_ticking_fast(
             block,
             self.regs,
@@ -1848,8 +1858,8 @@ impl Engine {
             self.links,
             self.defer_loads,
             cells,
-            self.fast_load.filter(|_| cells.is_some()),
-            self.fast_store.filter(|_| cells.is_some()),
+            fast_load,
+            fast_store,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1879,14 +1889,10 @@ impl Engine {
         if let Some(cells) = compiled.ticks_in_place() {
             self.ticked = Some(cells);
         }
-        if cells.is_some()
-            && let Some(fl) = self.fast_load
-        {
+        if let Some(fl) = fast_load {
             self.fast_loaded_plan = Some(fl);
         }
-        if cells.is_some()
-            && let Some(fs) = self.fast_store
-        {
+        if let Some(fs) = fast_store {
             self.fast_stored_plan = Some(fs);
         }
         let placed = compiled.at(offset);
