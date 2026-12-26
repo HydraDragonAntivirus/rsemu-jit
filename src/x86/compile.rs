@@ -1307,16 +1307,8 @@ fn reads_in_place(block: &Block, slots: Slots, slot_read_end: usize) -> Vec<bool
 /// The `mem` table, collected before anything is emitted so its addresses are
 /// final.
 fn descriptors(block: &Block) -> Box<[MemOp]> {
-    let insts = block.insts();
-    // The descriptor table is immutable once its addresses are embedded in
-    // generated code. Count first so the builder allocates exactly once rather
-    // than growing while collecting LD/ST descriptors.
-    let count = insts
-        .iter()
-        .filter(|inst| matches!(inst.op, Opcode::LD | Opcode::ST) && inst.mem.is_some())
-        .count();
-    let mut out = Vec::with_capacity(count);
-    for inst in insts {
+    let mut out = Vec::new();
+    for inst in block.insts() {
         if matches!(inst.op, Opcode::LD | Opcode::ST)
             && let Some(mem) = inst.mem
         {

@@ -642,15 +642,6 @@ unsafe fn temps_of<'a>(c: &Ctx, len: usize) -> &'a [u64] {
 /// exit compiled under [`Exits::Stored`] stores this same mapping from these
 /// same frame cells and sets [`Ctx::published`], so by the time this is
 /// reached there is nothing left to write and the first test says so.
-#[inline]
-fn publish_live<H: IrHost + ?Sized>(mark: &InsnStart, temps: &[u64], host: &mut H) {
-    for &(slot, temp) in &mark.live {
-        if let Some(value) = temps.get(temp.index()).copied() {
-            host.write_slot(slot, u128::from(value));
-        }
-    }
-}
-
 fn publish<H: IrHost + ?Sized>(c: &mut Ctx, block: &Block, temps: &[u64], host: &mut H) {
     if c.published != 0 {
         return;
@@ -662,37 +653,22 @@ fn publish<H: IrHost + ?Sized>(c: &mut Ctx, block: &Block, temps: &[u64], host: 
     let Some(mark) = block.marks().get(index) else {
         return;
     };
-    publish_live(mark, temps, host);
-}
-
-/// Whether a boundary's live map binds `slot` to a temporary.
-///
-/// `InsnStart::live` is maintained in slot order, so a binary search avoids
-/// scanning the whole live map for every `GET_SLOT` thunk.
-#[inline]
-fn live_map_shadows_slot<T>(live: &[(RegSlot, T)], slot: RegSlot) -> bool {
-    live.binary_search_by_key(&slot.0, |entry| entry.0.0).is_ok()
-}
-
-#[cfg(test)]
-mod live_map_lookup_tests {
-    use super::*;
-
-    #[test]
-    fn finds_present_and_absent_slots_in_slot_order() {
-        let live = [
-            (RegSlot(0), ()),
-            (RegSlot(4), ()),
-            (RegSlot(9), ()),
-            (RegSlot(u16::MAX), ()),
-        ];
-
-        assert!(live_map_shadows_slot(&live, RegSlot(0)));
-        assert!(live_map_shadows_slot(&live, RegSlot(4)));
-        assert!(live_map_shadows_slot(&live, RegSlot(9)));
-        assert!(live_map_shadows_slot(&live, RegSlot(u16::MAX)));
-        assert!(!live_map_shadows_slot(&live, RegSlot(7)));
+    for &(slot, temp) in &mark.live {
+        if let Some(value) = temps.get(temp.index()).copied() {
+            host.write_slot(slot, u128::from(value));
+        }
     }
+}
+
+/// Whether the pending boundary binds `slot` to a temporary.
+fn shadowed(c: &Ctx, block: &Block, slot: RegSlot) -> bool {
+    if c.published != 0 {
+        return false;
+    }
+    usize::try_from(c.mark)
+        .ok()
+        .and_then(|i| block.marks().get(i))
+        .is_some_and(|mark| mark.live.iter().any(|&(s, _)| s == slot))
 }
 
 /// Replay instructions `lo .. hi` of the block: its charges and its
@@ -1159,33 +1135,16 @@ unsafe extern "sysv64" fn get_slot_thunk<H: IrHost + FastMem>(raw: *mut c_void, 
         let c = ctx(raw);
         let block = &*c.block;
         let slot = RegSlot(slot as u16);
-
-        // Resolve the pending mark once. The old path looked it up in
-        // `shadowed` and then looked it up again in `publish`; this path also
-        // uses the slot-ordered live map to make the membership test logarithmic.
-        let pending = if c.published == 0 {
-            usize::try_from(c.mark)
-                .ok()
-                .and_then(|index| block.marks().get(index))
-                .filter(|mark| live_map_shadows_slot(&mark.live, slot))
-        } else {
-            None
-        };
-
-        let host = host_of::<H>(c);
-        if let Some(mark) = pending {
+        if shadowed(c, block, slot) {
             // Guest state is published lazily, so a slot the current boundary
             // binds is stale in the host until it is written out. Reading it
             // without this would hand back the value from before the temporary
             // took over — `ir::interp`, "Materializing guest state".
-            c.published = 1;
-            // SAFETY: `Engine::run` sized and initialized the shared frame to
-            // at least this block's temporary count before entering generated
-            // code; every live-map temporary is within that count.
             let temps = temps_of(c, block.temp_count());
-            publish_live(mark, temps, host);
+            let host = host_of::<H>(c);
+            publish(c, block, temps, host);
         }
-        host.read_slot(slot) as u64
+        host_of::<H>(c).read_slot(slot) as u64
     }
 }
 
@@ -2112,15 +2071,7 @@ impl Engine {
         // this is a mismatch only a caller mixing hosts on one engine can
         // produce, and the answer to it is the interpreter rather than a
         // wild read.
-        // Ask for the slot array only when generated code uses it: for
-        // in-place reads, or to validate that an in-place exit store targets
-        // the same array the host reads from. A buffer using neither needs no
-        // slot-plan callback on entry.
-        let mut slots = if self.in_place || self.stored != 0 {
-            host.slot_plan().map_or(::core::ptr::null(), |p| p.base)
-        } else {
-            ::core::ptr::null()
-        };
+        let mut slots = host.slot_plan().map_or(::core::ptr::null(), |p| p.base);
         if self.in_place && slots.is_null() {
             return None;
         }
@@ -2217,14 +2168,7 @@ impl Engine {
         // The inlined fast path's parameters, taken once per block. The
         // pointer is valid until the TLB is flushed, and a flush happens at a
         // block boundary (`Tlb::sync`) — never inside one.
-        // No generated access can name a software-TLB set unless at least
-        // one fast-load or fast-store plan was used when compiling this code
-        // buffer. Avoid asking the host for both plans when neither is used.
-        let (plan, stores) = if self.fast_loaded_plan.is_some() || self.fast_stored_plan.is_some() {
-            host.mem_plans()
-        } else {
-            (None, None)
-        };
+        let (plan, stores) = host.mem_plans();
         let mut vt = Vtable::of::<H>();
         if let Some(link) = links {
             vt.link = link;
