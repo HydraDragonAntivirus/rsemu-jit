@@ -1939,3 +1939,160 @@ mod jumping {
         assert!(jumped.2.jumped() > 0, "nothing jumped");
     }
 }
+
+// ---- the register-resident self-link loop --------------------------------
+
+#[cfg(all(feature = "jit-x86", any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
+mod fast_loop {
+    use super::*;
+    use rsemu_ir::{Cond, IrHost, Opcode};
+
+    struct Looping {
+        slots: [u64; 8],
+        ticks: u64,
+        dirty: DirtyPages,
+    }
+
+    impl IrHost for Looping {
+        fn read_slot(&mut self, slot: RegSlot) -> u128 {
+            u128::from(self.slots[slot.0 as usize])
+        }
+        fn write_slot(&mut self, slot: RegSlot, value: u128) {
+            self.slots[slot.0 as usize] = value as u64;
+        }
+        fn load(&mut self, _: &MemOp, _: u64) -> MemResult<u64> {
+            Err(BusError::Unassigned)
+        }
+        fn store(&mut self, _: &MemOp, _: u64, _: u64) -> MemResult {
+            Ok(())
+        }
+        fn charge(&mut self, ticks: u64) {
+            self.ticks += ticks;
+        }
+        fn insn_start(&mut self, _: &InsnStart) {}
+    }
+
+    impl StoreLog for Looping {
+        fn drain_dirty(&mut self, sink: &mut dyn FnMut(u64)) {
+            self.dirty.drain_dirty(sink);
+        }
+    }
+
+    impl FastMem for Looping {
+        fn slot_plan(&mut self) -> Option<crate::SlotPlan> {
+            Some(crate::SlotPlan {
+                base: self.slots.as_ptr(),
+            })
+        }
+        fn slot_store_plan(&mut self) -> Option<crate::SlotStorePlan> {
+            Some(crate::SlotStorePlan {
+                base: self.slots.as_mut_ptr(),
+                len: self.slots.len(),
+            })
+        }
+        fn links(&self) -> bool {
+            true
+        }
+        fn link_room(&mut self) -> u64 {
+            1 << 40
+        }
+    }
+
+    fn swap_loop(taken: bool) -> Block {
+        let mark = |pc, next_pc, ticks, live| InsnStart {
+            pc,
+            next_pc,
+            ticks,
+            live,
+        };
+        let mut b = BlockBuilder::new(0x1000, 0);
+        b.insn_start(mark(0x1000, 0x1004, 0, Vec::new()));
+        b.charge(1);
+        let a = b.get_slot(Type::I64, RegSlot(1));
+        let c = b.get_slot(Type::I64, RegSlot(2));
+        let n = b.get_slot(Type::I64, RegSlot(3));
+        let one = b.imm(Type::I64, Const::Int(1));
+        let zero = b.imm(Type::I64, Const::Int(0));
+        let next = b.binary(Opcode::SUB, Type::I64, n, one);
+        let done = b.setcond(Cond::Eq, Type::I64, next, zero);
+        let br = b.emit_raw(
+            Opcode::BRCOND,
+            Type::I64,
+            None,
+            None,
+            &[done],
+            None,
+            None,
+            0,
+        );
+        let count = if taken {
+            b.binary(Opcode::AND, Type::I64, next, next)
+        } else {
+            next
+        };
+        let live = vec![(RegSlot(1), c), (RegSlot(2), a), (RegSlot(3), count)];
+        b.insn_start(mark(0x1000, 0x1000, 1, live));
+        b.emit_raw(
+            Opcode::GOTO_TB,
+            Type::I64,
+            None,
+            None,
+            &[],
+            Some(Const::Int(0x1000)),
+            None,
+            0,
+        );
+        b.patch_aux(br, b.next_index() as u32);
+        let live = vec![(RegSlot(1), c), (RegSlot(2), a), (RegSlot(3), next)];
+        b.insn_start(mark(0x2000, 0x2000, 1, live));
+        b.exit_tb();
+        b.finish()
+    }
+
+    struct One(bool);
+
+    impl<H: ?Sized> Frontend<H> for One {
+        fn epoch(&mut self) -> Epoch {
+            Epoch::default()
+        }
+        fn key(&mut self) -> u64 {
+            0
+        }
+        fn pc_slot(&self) -> RegSlot {
+            PC
+        }
+        fn translate(&mut self, pc: u64) -> Result<Translation> {
+            Ok(Translation {
+                block: swap_loop(self.0),
+                page: pc & !PAGE_MASK,
+                insns: 1,
+            })
+        }
+    }
+
+    fn check(taken: bool) {
+        let run = |mut d: Dispatcher| {
+            let mut h = Looping {
+                slots: [0, 11, 22, 5, 0, 0, 0, 0],
+                ticks: 0,
+                dirty: DirtyPages::default(),
+            };
+            d.run(&mut One(taken), &mut h, 0x1000, 5).expect("runs");
+            (h.slots, h.ticks)
+        };
+        let interpreted = run(Dispatcher::with_cache(BlockCache::with_capacity(8)));
+        let compiled = run(Dispatcher::with_cache(BlockCache::with_capacity(8))
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer")));
+        assert_eq!(compiled, interpreted);
+    }
+
+    #[test]
+    fn a_fast_loop_moves_its_carried_registers_in_parallel() {
+        check(false);
+    }
+
+    #[test]
+    fn a_value_computed_on_the_back_edge_does_not_panic_the_compiler() {
+        check(true);
+    }
+}
