@@ -1678,11 +1678,16 @@ impl<'a> Compiler<'a> {
         // second set of pushes would grow the host stack once per guest
         // branch.
         self.chain = self.asm.here() as u64;
-        let link = self.self_link();
-        self.link = link;
-        if let Some(link) = link {
-            self.emit_fast_loop(link);
+        let mut link = self.self_link();
+        if let Some(l) = link {
+            let has_mem = insts[..l.at]
+                .iter()
+                .any(|i| matches!(i.op, Opcode::LD | Opcode::ST));
+            if !self.emit_fast_loop(l) && has_mem {
+                link = None;
+            }
         }
+        self.link = link;
         for (at, inst) in insts.iter().enumerate() {
             if let Some(link) = link
                 && link.at == at
@@ -1867,12 +1872,15 @@ impl<'a> Compiler<'a> {
             return false;
         };
         let temps = self.block.temp_count();
+        let publish = |slot: u16| only.is_none_or(|set| set.binary_search(&slot).is_ok());
         if record.live.iter().any(|&(slot, temp)| {
-            u32::from(slot.0) >= limit || temp.index() >= temps || !self.alloc.frame_backed(temp)
+            publish(slot.0)
+                && (u32::from(slot.0) >= limit
+                    || temp.index() >= temps
+                    || !self.alloc.frame_backed(temp))
         }) {
             return false;
         }
-        let publish = |slot: u16| only.is_none_or(|set| set.binary_search(&slot).is_ok());
         if record.live.iter().any(|&(slot, _)| publish(slot.0)) {
             self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::SLOTS);
         }
@@ -1900,20 +1908,26 @@ impl<'a> Compiler<'a> {
     /// `rounds` reaches zero) stores the committed `entry_slots` and remaining
     /// `LINK_ROOM` and falls through into the full body, which executes the
     /// final round with complete flags and boundary bookkeeping.
-    fn emit_fast_loop(&mut self, link: Link) {
+    fn emit_fast_loop(&mut self, link: Link) -> bool {
         let Some(cond) = link.cond else {
-            return;
+            return false;
         };
         let Exits::Stored { slots: limit } = self.exit_policy else {
-            return;
+            return false;
         };
         let at = link.at;
         let br = cond.br;
         if br >= at || self.branches.iter().any(|&(_, target)| target == at) {
-            return;
+            return false;
+        }
+        if self.block.insts()[br + 1..at]
+            .iter()
+            .any(|i| matches!(i.op, Opcode::LD | Opcode::ST))
+        {
+            return false;
         }
         let Some((lo, hi)) = self.plan.at[at] else {
-            return;
+            return false;
         };
         let pending = self.plan.events[lo as usize..hi as usize]
             .iter()
@@ -1923,12 +1937,8 @@ impl<'a> Compiler<'a> {
                 _ => None,
             });
         let Some(record) = pending.and_then(|mark| self.block.marks().get(mark as usize)) else {
-            return;
+            return false;
         };
-        if record.live.iter().any(|&(slot, _)| u32::from(slot.0) >= limit) {
-            return;
-        }
-
         let insts = self.block.insts();
         let entry_slots = &self.entry_slots;
         let mut exit_pairs: Vec<(u16, Temp)> = Vec::new();
@@ -1937,12 +1947,18 @@ impl<'a> Compiler<'a> {
                 exit_pairs.push((slot.0, temp));
             }
         }
-        if exit_pairs.is_empty() {
-            return;
+        if exit_pairs.is_empty()
+            || exit_pairs
+                .iter()
+                .any(|&(slot, _)| u32::from(slot) >= limit)
+        {
+            return false;
         }
         let written_slot = |slot: u16| record.live.iter().any(|&(s, _)| s.0 == slot);
+        let mut carried_slots: Vec<u16> = exit_pairs.iter().map(|&(s, _)| s).collect();
+        carried_slots.sort_unstable();
+        carried_slots.dedup();
 
-        // Backward live slice from `exit_pairs` and `insts[br]` sources.
         let n_temps = self.block.temp_count();
         let mut live_exit = vec![false; n_temps];
         for &(_, t) in &exit_pairs {
@@ -1957,8 +1973,6 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Check if `brcond` can fold a `SETCOND` or `XOR(SETCOND, 1)` directly
-        // into a single `cmp` + `jcc`.
         let mut def_of: Vec<Option<usize>> = vec![None; n_temps];
         for (i, inst) in insts[..br].iter().enumerate() {
             if let Some(d) = inst.dst
@@ -1967,6 +1981,7 @@ impl<'a> Compiler<'a> {
                 def_of[d.index()] = Some(i);
             }
         }
+
         let mut folded_br: Option<(Temp, Temp, Cc, usize)> = None;
         let br_srcs = self.block.srcs(br);
         let br_bit = if br_srcs.len() == 1 {
@@ -1976,7 +1991,6 @@ impl<'a> Compiler<'a> {
             && self.imm(br, 1) == Some(0)
             && matches!(insts[br].cond, Some(Cond::Eq | Cond::Ne))
         {
-            // `side_exit` emits `brcond.i1 eq/ne cond, 0` (exit when cond == 0 if Eq).
             Some((br_srcs[0], insts[br].cond == Some(Cond::Eq)))
         } else {
             None
@@ -2010,7 +2024,6 @@ impl<'a> Compiler<'a> {
                     let cc = cc_of(c);
                     let cc = if inv { invert(cc) } else { cc };
                     folded_br = Some((ssrcs[0], ssrcs[1], cc, si));
-                    // Recompute liveness ignoring the folded `sel` / `xor` / `setcond`.
                     if sel.index() < n_temps {
                         live[sel.index()] = false;
                     }
@@ -2030,13 +2043,69 @@ impl<'a> Compiler<'a> {
             }
         }
 
+        let mem_addr_invariant = |i: usize| -> bool {
+            let srcs = self.block.srcs(i);
+            let Some(&addr) = srcs.first() else {
+                return false;
+            };
+            let Some(di) = def_of.get(addr.index()).copied().flatten() else {
+                return false;
+            };
+            let ainst = &insts[di];
+            if ainst.op != Opcode::GET_SLOT {
+                return false;
+            }
+            let slot = (ainst.aux & 0xffff) as u16;
+            let identity = exit_pairs.iter().any(|&(s, t)| {
+                s == slot
+                    && def_of
+                        .get(t.index())
+                        .copied()
+                        .flatten()
+                        .is_some_and(|li| {
+                            insts[li].op == Opcode::GET_SLOT
+                                && (insts[li].aux & 0xffff) as u16 == slot
+                        })
+            });
+            identity || (carried_slots.binary_search(&slot).is_err() && !written_slot(slot))
+        };
+
+        let mut used_temps = vec![false; self.block.temp_count()];
+        for i in 0..insts.len() {
+            for t in self.block.srcs(i) {
+                if t.index() < used_temps.len() {
+                    used_temps[t.index()] = true;
+                }
+            }
+        }
+        let guard_ld = |i: usize| -> bool {
+            insts[i].op == Opcode::LD
+                && insts[i].mem.as_ref().is_some_and(|m| m.volatile)
+                && insts[i].dst.is_none_or(|d| {
+                    d.index() >= used_temps.len() || !used_temps[d.index()]
+                })
+        };
+        let guard_br = |i: usize| -> bool {
+            i + 1 < insts.len() && insts[i].op == Opcode::BRCOND && guard_ld(i + 1)
+        };
         let mut keep = vec![false; br];
         for i in (0..br).rev() {
             let inst = &insts[i];
-            let Some(dst) = inst.dst else {
+            if guard_ld(i) || guard_br(i) {
                 continue;
+            }
+            if matches!(inst.op, Opcode::LD | Opcode::ST) {
+                if !self.fast_mem_ok(inst) || !mem_addr_invariant(i) {
+                    return false;
+                }
+            }
+            let needed = if inst.op == Opcode::ST {
+                true
+            } else {
+                inst.dst
+                    .is_some_and(|d| d.index() < n_temps && live[d.index()])
             };
-            if dst.index() >= n_temps || !live[dst.index()] {
+            if !needed {
                 continue;
             }
             keep[i] = true;
@@ -2047,10 +2116,6 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Validate every kept instruction is in the register-only subset.
-        let mut carried_slots: Vec<u16> = exit_pairs.iter().map(|&(s, _)| s).collect();
-        carried_slots.sort_unstable();
-        carried_slots.dedup();
         let mut invariant_slots: Vec<u16> = Vec::new();
         let mut need_temps: Vec<Temp> = Vec::new();
 
@@ -2062,12 +2127,12 @@ impl<'a> Compiler<'a> {
             match inst.op {
                 Opcode::GET_SLOT => {
                     if !self.in_place[i] {
-                        return;
+                        return false;
                     }
                     let slot = (inst.aux & 0xffff) as u16;
                     if carried_slots.binary_search(&slot).is_err() {
                         if written_slot(slot) {
-                            return;
+                            return false;
                         }
                         if !invariant_slots.contains(&slot) {
                             invariant_slots.push(slot);
@@ -2076,20 +2141,21 @@ impl<'a> Compiler<'a> {
                 }
                 Opcode::MOV => {
                     if !matches!(inst.ty, Type::I64 | Type::I32 | Type::I1) {
-                        return;
+                        return false;
                     }
                 }
                 Opcode::ADD | Opcode::SUB | Opcode::AND | Opcode::OR | Opcode::XOR => {
                     if !matches!(inst.ty, Type::I64 | Type::I1) || self.block.srcs(i).len() != 2 {
-                        return;
+                        return false;
                     }
                 }
                 Opcode::EXT_Z | Opcode::TRUNC => {
                     if !matches!(inst.ty, Type::I64 | Type::I32 | Type::I1) {
-                        return;
+                        return false;
                     }
                 }
-                _ => return,
+                Opcode::LD | Opcode::ST => {}
+                _ => return false,
             }
             if let Some(d) = inst.dst {
                 if inst.op != Opcode::GET_SLOT && !need_temps.contains(&d) {
@@ -2098,7 +2164,6 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Validate branch shape.
         if folded_br.is_none() {
             let binst = &insts[br];
             match (binst.cond, self.block.srcs(br).len()) {
@@ -2106,12 +2171,10 @@ impl<'a> Compiler<'a> {
                     if matches!(binst.ty, Type::I64)
                         && !matches!(c, Cond::LtS | Cond::LeS | Cond::GtS | Cond::GeS) => {}
                 (_, 1) => {}
-                _ => return,
+                _ => return false,
             }
         }
 
-        // Assign registers from the 7-register bank (leaving rax/rcx/rdx scratch,
-        // rsi = slots_ptr, rdi = rounds, rbx = ctx, r12 = temps, r14 = vt).
         const BANK: [Reg; 7] = [
             Reg::R8,
             Reg::R9,
@@ -2122,7 +2185,7 @@ impl<'a> Compiler<'a> {
             Reg::Rbp,
         ];
         if carried_slots.len() + invariant_slots.len() + need_temps.len() > BANK.len() {
-            return;
+            return false;
         }
         let mut cursor = 0usize;
         let mut slot_reg: Vec<(u16, Reg)> = Vec::new();
@@ -2148,7 +2211,6 @@ impl<'a> Compiler<'a> {
                 .map(|&(_, r)| r)
                 .expect("slot assigned")
         };
-        // Map kept GET_SLOT destination temps directly to their slot register.
         for (i, &k) in keep.iter().enumerate() {
             if k && insts[i].op == Opcode::GET_SLOT
                 && let Some(d) = insts[i].dst
@@ -2157,7 +2219,6 @@ impl<'a> Compiler<'a> {
                 temp_reg[d.index()] = Some(find_slot_reg(slot));
             }
         }
-        // Entry check: ask `vt::LINK(ctx, ticks)` if unasked.
         let ticks = u32::try_from(link.ticks).unwrap_or(u32::MAX);
         self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::LINK_ROOM);
         self.asm.alu_ri(Alu::Cmp, Reg::Rax, -1);
@@ -2169,8 +2230,7 @@ impl<'a> Compiler<'a> {
         self.asm.test_rr(Reg::Rax, Reg::Rax);
         let skip_all = self.asm.jcc(Cc::E);
 
-        // Helper to read a temp (either immediate or assigned register).
-        let consts = &self.consts;
+        let consts = self.consts.clone();
         let get_reg = |asm: &mut Asm, scratch: Reg, t: Temp| -> Reg {
             if let Some(r) = temp_reg.get(t.index()).copied().flatten() {
                 r
@@ -2182,7 +2242,6 @@ impl<'a> Compiler<'a> {
             }
         };
 
-        // Load rounds -> rdi, slots_ptr -> rsi, and initial slot values.
         self.asm.mov_rr(Reg::Rdi, Reg::Rax);
         self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::SLOTS);
         for &(slot, r) in &slot_reg {
@@ -2192,10 +2251,11 @@ impl<'a> Compiler<'a> {
             self.asm.mov_rm(r, Reg::Rsi, i32::from(slot) * 8);
         }
 
-        // Closed-form O(1) trip count when the only mutated loop-carried slot
-        // is a monotonic `iv += step` (`step >= 1`) exited by unsigned
-        // `iv_next >= limit`. Unchanged slots (`slot = GET_SLOT(slot)`) are
-        // invariant and ignored.
+        let has_mem = keep
+            .iter()
+            .enumerate()
+            .any(|(i, &k)| k && matches!(insts[i].op, Opcode::LD | Opcode::ST));
+
         let is_identity_slot = |slot: u16, t: Temp| -> bool {
             def_of.get(t.index()).copied().flatten().is_some_and(|li| {
                 insts[li].op == Opcode::GET_SLOT && (insts[li].aux & 0xffff) as u16 == slot
@@ -2206,7 +2266,8 @@ impl<'a> Compiler<'a> {
             .copied()
             .filter(|&(slot, temp)| !is_identity_slot(slot, temp))
             .collect();
-        if mutated_pairs.len() == 1
+        if !has_mem
+            && mutated_pairs.len() == 1
             && let Some((a, b, Cc::Ae, _)) = folded_br
         {
             let (iv_slot, iv_next) = mutated_pairs[0];
@@ -2265,7 +2326,6 @@ impl<'a> Compiler<'a> {
             {
                 let iv_r = find_slot_reg(iv_slot);
                 let lim_r = get_reg(&mut self.asm, Reg::Rcx, b);
-                // If `iv >= limit` already, complete 0 iterations in fast path.
                 self.asm.alu_rr(Alu::Cmp, iv_r, lim_r);
                 let no_fast = self.asm.jcc(Cc::Ae);
                 self.asm.mov_rr(Reg::Rax, lim_r);
@@ -2287,15 +2347,42 @@ impl<'a> Compiler<'a> {
                 }
                 self.asm.alu_rr(Alu::Add, iv_r, Reg::Rax);
                 self.asm.mov_mr(Reg::Rbx, off::LINK_ROOM, Reg::Rdi);
+                self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::SLOTS);
                 self.asm.mov_mr(Reg::Rsi, i32::from(iv_slot) * 8, iv_r);
                 self.asm.bind(no_fast);
                 self.asm.bind(no_fast2);
                 self.asm.bind(skip_all);
-                return;
+                return true;
             }
         }
 
+        let mut entry_bail: Vec<Fixup> = Vec::new();
+        if let Some((_clocks, _bus, last_vpage_off, last_tag_off)) = self.fast_store {
+            for (i, &k) in keep.iter().enumerate() {
+                if k && insts[i].op == Opcode::ST {
+                    let srcs = self.block.srcs(i);
+                    let ar = get_reg(&mut self.asm, Reg::Rax, srcs[0]);
+                    if ar != Reg::Rax {
+                        self.asm.mov_rr(Reg::Rax, ar);
+                    }
+                    self.asm
+                        .alu_ri(Alu::And, Reg::Rax, (!PAGE_MASK) as i64 as i32);
+                    self.asm.mov_rm(Reg::Rdx, Reg::Rbx, off::HOST);
+                    self.asm
+                        .alu_rm(Alu::Cmp, Reg::Rax, Reg::Rdx, last_vpage_off);
+                    entry_bail.push(self.asm.jcc(Cc::Ne));
+                    self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::ST_TAG);
+                    self.asm
+                        .alu_rm(Alu::Cmp, Reg::Rax, Reg::Rdx, last_tag_off);
+                    entry_bail.push(self.asm.jcc(Cc::Ne));
+                }
+            }
+        }
+
+        let cells = self.ticks;
         let loop_head = self.asm.here();
+        let mut slow_bail: Vec<(i32, Vec<Fixup>)> = Vec::new();
+        let mut poison = 0i32;
         for (i, &k) in keep.iter().enumerate() {
             if !k {
                 continue;
@@ -2304,61 +2391,128 @@ impl<'a> Compiler<'a> {
             if inst.op == Opcode::GET_SLOT {
                 continue;
             }
-            let dst = inst.dst.expect("kept inst has dst");
-            let dreg = temp_reg[dst.index()].expect("dst has reg");
             let srcs = self.block.srcs(i);
             match inst.op {
-                Opcode::MOV => match (srcs.first().copied(), inst.imm) {
-                    (Some(s), _) => {
-                        let sr = get_reg(&mut self.asm, Reg::Rax, s);
-                        if sr != dreg {
-                            self.asm.mov_rr(dreg, sr);
-                        }
+                Opcode::LD => {
+                    let mem = inst.mem.expect("a load carries its descriptor");
+                    let bytes = mem.size.bytes();
+                    let ar = get_reg(&mut self.asm, Reg::Rax, srcs[0]);
+                    if ar != Reg::Rax {
+                        self.asm.mov_rr(Reg::Rax, ar);
                     }
-                    (None, Some(c)) => self.asm.mov_ri(dreg, c.bits() as u64),
-                    _ => unreachable!(),
-                },
-                Opcode::ADD | Opcode::SUB | Opcode::AND | Opcode::OR | Opcode::XOR => {
-                    let alu = match inst.op {
-                        Opcode::ADD => Alu::Add,
-                        Opcode::SUB => Alu::Sub,
-                        Opcode::AND => Alu::And,
-                        Opcode::OR => Alu::Or,
-                        _ => Alu::Xor,
-                    };
-                    let lhs = get_reg(&mut self.asm, Reg::Rax, srcs[0]);
-                    if lhs != dreg {
-                        self.asm.mov_rr(dreg, lhs);
+                    let slow = self.probe(off::TLB_BASE, off::TLB_MASK, off::TAG_BITS, bytes);
+                    self.asm.load_zx(Reg::Rax, Reg::Rdx, 0, bytes);
+                    if mem.sign == Sign::Signed {
+                        self.sext(Reg::Rax, mem.size.bits());
                     }
-                    if let Some(v) = self.imm(i, 1).and_then(|v| i32::try_from(v as i64).ok()) {
-                        self.asm.alu_ri(alu, dreg, v);
+                    let dst = inst.dst.expect("a load has a destination");
+                    let dreg = temp_reg[dst.index()].expect("dst has reg");
+                    if dreg != Reg::Rax {
+                        self.asm.mov_rr(dreg, Reg::Rax);
+                    }
+                    let (clocks, bus_locked_off) =
+                        self.fast_load.expect("loads were checked for a fast plan");
+                    if let Some(cells) = cells {
+                        self.asm.mov_rm(Reg::Rdx, Reg::Rbx, off::HOST);
+                        self.asm
+                            .alu_mi(Alu::Add, Reg::Rdx, cells.used(), clocks as i32);
+                        self.asm.mov_mi(Reg::Rdx, cells.cur_access(), 1);
+                        self.asm.mov_mi(Reg::Rdx, bus_locked_off, 0);
+                    }
+                    self.bump(off::FAST_HITS);
+                    if let Some((_, list)) = slow_bail.iter_mut().find(|(r, _)| *r == poison) {
+                        list.extend(slow);
                     } else {
-                        let rhs = get_reg(&mut self.asm, Reg::Rcx, srcs[1]);
-                        self.asm.alu_rr(alu, dreg, rhs);
+                        slow_bail.push((poison, slow));
                     }
-                    if inst.ty == Type::I1 && matches!(inst.op, Opcode::ADD | Opcode::SUB) {
-                        self.asm.alu_ri(Alu::And, dreg, 1);
-                    }
+                    poison = poison.saturating_add(clocks as i32);
                 }
-                Opcode::EXT_Z | Opcode::TRUNC => {
-                    let sr = get_reg(&mut self.asm, Reg::Rax, srcs[0]);
-                    if inst.ty == Type::I32 {
-                        self.asm.mov_rr32(dreg, sr);
-                    } else if inst.ty == Type::I1 {
-                        if sr != dreg {
-                            self.asm.mov_rr(dreg, sr);
+                Opcode::ST => {
+                    let mem = inst.mem.expect("a store carries its descriptor");
+                    let bytes = mem.size.bytes();
+                    let ar = get_reg(&mut self.asm, Reg::Rax, srcs[0]);
+                    if ar != Reg::Rax {
+                        self.asm.mov_rr(Reg::Rax, ar);
+                    }
+                    let slow = self.probe(off::ST_BASE, off::ST_MASK, off::ST_TAG, bytes);
+                    let vr = get_reg(&mut self.asm, Reg::Rcx, srcs[1]);
+                    self.asm.store_trunc(Reg::Rdx, 0, vr, bytes);
+                    let (clocks, bus_locked_off, _vp, _tg) =
+                        self.fast_store.expect("stores were checked for a fast plan");
+                    if let Some(cells) = cells {
+                        self.asm.mov_rm(Reg::Rdx, Reg::Rbx, off::HOST);
+                        self.asm
+                            .alu_mi(Alu::Add, Reg::Rdx, cells.used(), clocks as i32);
+                        self.asm.mov_mi(Reg::Rdx, cells.cur_access(), 1);
+                        self.asm.mov_mi(Reg::Rdx, bus_locked_off, 0);
+                    }
+                    self.bump(off::FAST_WRITES);
+                    if let Some((_, list)) = slow_bail.iter_mut().find(|(r, _)| *r == poison) {
+                        list.extend(slow);
+                    } else {
+                        slow_bail.push((poison, slow));
+                    }
+                    poison = poison.saturating_add(clocks as i32);
+                }
+                _ => {
+                    let dst = inst.dst.expect("kept inst has dst");
+                    let dreg = temp_reg[dst.index()].expect("dst has reg");
+                    match inst.op {
+                        Opcode::MOV => match (srcs.first().copied(), inst.imm) {
+                            (Some(s), _) => {
+                                let sr = get_reg(&mut self.asm, Reg::Rax, s);
+                                if sr != dreg {
+                                    self.asm.mov_rr(dreg, sr);
+                                }
+                            }
+                            (None, Some(c)) => self.asm.mov_ri(dreg, c.bits() as u64),
+                            _ => unreachable!(),
+                        },
+                        Opcode::ADD | Opcode::SUB | Opcode::AND | Opcode::OR | Opcode::XOR => {
+                            let alu = match inst.op {
+                                Opcode::ADD => Alu::Add,
+                                Opcode::SUB => Alu::Sub,
+                                Opcode::AND => Alu::And,
+                                Opcode::OR => Alu::Or,
+                                _ => Alu::Xor,
+                            };
+                            let lhs = get_reg(&mut self.asm, Reg::Rax, srcs[0]);
+                            if lhs != dreg {
+                                self.asm.mov_rr(dreg, lhs);
+                            }
+                            if let Some(v) =
+                                self.imm(i, 1).and_then(|v| i32::try_from(v as i64).ok())
+                            {
+                                self.asm.alu_ri(alu, dreg, v);
+                            } else {
+                                let rhs = get_reg(&mut self.asm, Reg::Rcx, srcs[1]);
+                                self.asm.alu_rr(alu, dreg, rhs);
+                            }
+                            if inst.ty == Type::I1
+                                && matches!(inst.op, Opcode::ADD | Opcode::SUB)
+                            {
+                                self.asm.alu_ri(Alu::And, dreg, 1);
+                            }
                         }
-                        self.asm.alu_ri(Alu::And, dreg, 1);
-                    } else if sr != dreg {
-                        self.asm.mov_rr(dreg, sr);
+                        Opcode::EXT_Z | Opcode::TRUNC => {
+                            let sr = get_reg(&mut self.asm, Reg::Rax, srcs[0]);
+                            if inst.ty == Type::I32 {
+                                self.asm.mov_rr32(dreg, sr);
+                            } else if inst.ty == Type::I1 {
+                                if sr != dreg {
+                                    self.asm.mov_rr(dreg, sr);
+                                }
+                                self.asm.alu_ri(Alu::And, dreg, 1);
+                            } else if sr != dreg {
+                                self.asm.mov_rr(dreg, sr);
+                            }
+                        }
+                        _ => unreachable!(),
                     }
                 }
-                _ => unreachable!(),
             }
         }
 
-        // Evaluate branch condition: if true, guest loop exits -> run full body
-        // with pre-iteration committed `slot_reg` and remaining `rdi`.
         let exit_loop = if let Some((a, b, cc, _)) = folded_br {
             let ar = get_reg(&mut self.asm, Reg::Rax, a);
             if let Some(v) = consts
@@ -2397,7 +2551,6 @@ impl<'a> Compiler<'a> {
             self.asm.jcc(cc)
         };
 
-        // Commit updated loop-carried slots, decrement rounds, repeat!
         for &(slot, temp) in &exit_pairs {
             let dst_r = find_slot_reg(slot);
             let src_r = get_reg(&mut self.asm, Reg::Rax, temp);
@@ -2409,20 +2562,81 @@ impl<'a> Compiler<'a> {
         let back = self.asm.jcc(Cc::Ne);
         self.asm.bind_to(back, loop_head);
 
-        // Both exits (`rounds == 0` fall-through and `exit_loop` break) write
-        // back the committed `slot_reg`s and remaining `rdi` to `Ctx::link_room`.
         self.asm.bind(exit_loop);
         self.asm.mov_mr(Reg::Rbx, off::LINK_ROOM, Reg::Rdi);
+        self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::SLOTS);
         for &(slot, r) in &slot_reg {
             self.asm.mov_mr(Reg::Rsi, i32::from(slot) * 8, r);
         }
-        self.asm.bind(skip_all);
-    }
+        let mut to_end: Vec<Fixup> = vec![self.asm.jmp()];
 
+        for (rollback, fixes) in &slow_bail {
+            for f in fixes {
+                self.asm.bind(*f);
+            }
+            if *rollback != 0
+                && let Some(cells) = cells
+            {
+                self.asm.mov_rm(Reg::Rdx, Reg::Rbx, off::HOST);
+                self.asm
+                    .alu_mi(Alu::Sub, Reg::Rdx, cells.used(), *rollback);
+            }
+            self.asm.mov_mr(Reg::Rbx, off::LINK_ROOM, Reg::Rdi);
+            self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::SLOTS);
+            for &(slot, r) in &slot_reg {
+                self.asm.mov_mr(Reg::Rsi, i32::from(slot) * 8, r);
+            }
+            self.ctx_to_rdi();
+            let packed = (u64::from(hi) << 32) | u64::from(cond.exit_head);
+            self.asm.mov_ri(Reg::Rsi, packed);
+            self.call(vt::HAND_OVER);
+            to_end.push(self.asm.jmp());
+        }
+        if !entry_bail.is_empty() {
+            for f in &entry_bail {
+                self.asm.bind(*f);
+            }
+            self.asm.mov_mr(Reg::Rbx, off::LINK_ROOM, Reg::Rdi);
+            self.ctx_to_rdi();
+            let packed = (u64::from(hi) << 32) | u64::from(cond.exit_head);
+            self.asm.mov_ri(Reg::Rsi, packed);
+            self.call(vt::HAND_OVER);
+            to_end.push(self.asm.jmp());
+        }
+        let end = self.asm.here();
+        self.asm.bind(skip_all);
+        for f in to_end {
+            self.asm.bind_to(f, end);
+        }
+        true
+    }
     /// Where this block may go back to its own entry without a call, what
     /// one round charges and retires, and — for a loop whose back edge is
     /// conditional — where its branch is. See the module docs' "Direct
     /// self-links" for why each condition is there.
+    /// Whether `inst` is a memory access the register-resident fast loop can
+    /// serve without any call: an inlinable, non-volatile load or store with
+    /// the host's inline access and tick plans available.
+    fn fast_mem_ok(&self, inst: &Inst) -> bool {
+        let Some(mem) = inst.mem else {
+            return false;
+        };
+        if !Self::inlinable(&mem) || self.ticks.is_none() {
+            return false;
+        }
+        match inst.op {
+            Opcode::LD => self.fast_load.is_some(),
+            Opcode::ST => self.fast_store.is_some(),
+            _ => false,
+        }
+    }
+
+    fn fast_mem_clocks(&self) -> Option<u64> {
+        self.fast_load
+            .map(|(c, _)| c)
+            .or_else(|| self.fast_store.map(|(c, ..)| c))
+    }
+
     fn self_link(&self) -> Option<Link> {
         if !self.links || !matches!(self.exit_policy, Exits::Stored { .. }) {
             return None;
@@ -2440,9 +2654,38 @@ impl<'a> Compiler<'a> {
         // Nothing ahead of it reaches the host but the flush at its exit:
         // no access, no slot read by a call, no helper, no fence — and no
         // branch but at most one, which must jump over the `goto_tb`.
+        let mut used_temps = vec![false; self.block.temp_count()];
+        for i in 0..insts.len() {
+            for t in self.block.srcs(i) {
+                if t.index() < used_temps.len() {
+                    used_temps[t.index()] = true;
+                }
+            }
+        }
+        let guard_ld = |i: usize| -> bool {
+            insts[i].op == Opcode::LD
+                && insts[i].mem.as_ref().is_some_and(|m| m.volatile)
+                && insts[i].dst.is_none_or(|d| {
+                    d.index() >= used_temps.len() || !used_temps[d.index()]
+                })
+        };
+        let guard_br = |i: usize| -> bool {
+            i + 1 < insts.len() && insts[i].op == Opcode::BRCOND && guard_ld(i + 1)
+        };
         let mut branch = None;
+        let mut access_ticks: Option<u64> = Some(0);
         for (i, (inst, &pure)) in insts[..at].iter().zip(&self.in_place).enumerate() {
-            if (calls_inside(inst.op) && !pure) || inst.op == Opcode::FENCE {
+            if guard_ld(i) || guard_br(i) {
+                continue;
+            }
+            if inst.op == Opcode::LD || inst.op == Opcode::ST {
+                if !self.fast_mem_ok(inst) {
+                    return None;
+                }
+                if let Some(clocks) = self.fast_mem_clocks() {
+                    access_ticks = access_ticks.and_then(|t| t.checked_add(clocks));
+                }
+            } else if (calls_inside(inst.op) && !pure) || inst.op == Opcode::FENCE {
                 return None;
             }
             if inst.op == Opcode::BRCOND {
@@ -2455,55 +2698,55 @@ impl<'a> Compiler<'a> {
         if branch.is_none() && at + 1 != insts.len() {
             return None;
         }
-        // One flush with a summary over everything a round runs — or, with
-        // a branch, two: the one ahead of the branch, over everything up to
-        // it, and the exit's, over the taken side.
-        let head = |lo: u32| match self.plan.events.get(lo as usize) {
-            Some(&Event::Head {
-                before,
-                after,
-                count,
-                ..
-            }) => Some((u32::from(before) + u32::from(after), u32::from(count))),
-            _ => None,
+        let allowed_flush = |i: usize| {
+            i < insts.len()
+                && (self.fast_mem_ok(&insts[i]) || guard_ld(i) || guard_br(i))
         };
-        let (lo, hi) = self.plan.at[at]?;
-        let (exit_ticks, exit_count) = head(lo)?;
+        let (lo_at, hi_at) = self.plan.at[at]?;
+        let mut round_ticks = 0u32;
+        for event in &self.plan.events[..hi_at as usize] {
+            match *event {
+                Event::Charge(t) => {
+                    round_ticks = round_ticks.checked_add(u32::try_from(t).ok()?)?;
+                }
+                Event::Boundary { ticks, .. } => {
+                    round_ticks = round_ticks.checked_add(u32::try_from(ticks).ok()?)?;
+                }
+                Event::Head { .. } => {}
+            }
+        }
+        let access_ticks = u32::try_from(access_ticks?).ok()?;
+        let ticks = round_ticks.checked_add(access_ticks)?;;
         let Some(br) = branch else {
-            if self.plan.at[..at].iter().any(Option::is_some)
-                || lo != 0
-                || hi as usize != self.plan.events.len()
+            if self.plan.at[..at]
+                .iter()
+                .enumerate()
+                .any(|(i, r)| r.is_some() && !allowed_flush(i))
             {
                 return None;
             }
-            // Every boundary but the exit's begins a guest instruction.
             return Some(Link {
                 at,
-                ticks: exit_ticks,
+                ticks,
                 cond: None,
             });
         };
         if self.plan.at[..at]
             .iter()
             .enumerate()
-            .any(|(i, r)| r.is_some() != (i == br))
+            .any(|(i, r)| r.is_some() != (i == br) && !(r.is_some() && allowed_flush(i)))
         {
             return None;
         }
         let (blo, bhi) = self.plan.at[br]?;
-        if blo != 0 || lo == 0 {
-            return None;
-        }
-        let (body_ticks, _body_count) = head(0)?;
-        let _ = exit_count;
         Some(Link {
             at,
-            ticks: body_ticks.checked_add(exit_ticks)?,
+            ticks,
             cond: Some(CondLink {
                 br,
                 target: insts[br].aux as usize,
                 body: (blo, bhi),
-                exit_head: lo,
+                exit_head: lo_at,
             }),
         })
     }
@@ -2554,7 +2797,9 @@ impl<'a> Compiler<'a> {
         let none = self.asm.jcc(Cc::Ae);
         self.ctx_to_rdi();
         let second = link.cond.map_or(0, |c| c.exit_head);
-        self.asm.mov_ri32(Reg::Rsi, second);
+        let hi = self.plan.at[link.at].map_or(0, |(_, hi)| hi);
+        let packed = (u64::from(hi) << 32) | u64::from(second);
+        self.asm.mov_ri(Reg::Rsi, packed);
         self.call(vt::HAND_OVER);
         self.asm.bind(none);
     }

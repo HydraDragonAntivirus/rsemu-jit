@@ -839,7 +839,9 @@ unsafe extern "sysv64" fn hand_over_thunk<H: IrHost + FastMem>(raw: *mut c_void,
         let c = ctx(raw);
         let block = &*c.block;
         let all = ::core::slice::from_raw_parts(c.events, c.event_count as usize);
-        hand_over::<H>(c, block, all, second);
+        let lo = (second & 0xffff_ffff) as usize;
+        let hi = (second >> 32) as usize;
+        hand_over::<H>(c, block, all, lo, hi);
     }
 }
 
@@ -847,29 +849,23 @@ unsafe extern "sysv64" fn hand_over_thunk<H: IrHost + FastMem>(raw: *mut c_void,
 /// conditional back edge's exit is, or zero for a loop whose one flush is
 /// at `lo`: each round then made two flushes, the branch's over the body
 /// and the exit's over the taken side, and is handed over as both.
-fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], second: u64) {
-    let owed = if c.link_room < c.link_budget {
-        let n = c.link_budget - c.link_room;
-        c.link_budget = c.link_room;
-        n
-    } else {
+fn hand_over<H: IrHost + FastMem>(
+    c: &mut Ctx,
+    block: &Block,
+    all: &[Event],
+    _lo: usize,
+    hi: usize,
+) {
+    let owed = c.link_budget.saturating_sub(c.link_room);
+    if owed == 0 {
+        return;
+    }
+    let all = &all[..hi.min(all.len())];
+    let Some(round) = round_stretch(block, all) else {
         return;
     };
-    let Some(body) = summarised(block, all, 0) else {
-        return;
-    };
-    let exit = if second == 0 {
-        None
-    } else {
-        match summarised(block, all, second) {
-            Some(exit) => Some(exit),
-            None => return,
-        }
-    };
-    let insns_per_round = match &exit {
-        Some(e) => body.count.wrapping_add(e.count).saturating_sub(1),
-        None => body.count.saturating_sub(1),
-    };
+    c.link_budget = c.link_room;
+    let insns_per_round = round.count.saturating_sub(1);
     c.linked = c.linked.wrapping_add(owed);
     c.linked_insns = c
         .linked_insns
@@ -882,14 +878,8 @@ fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], sec
         // Call `stretch` once to establish `cur_*`, fold the middle `owed - 2`
         // rounds directly into `cells.used()`, and call `stretch` once more for
         // the final round so `end*`/`cur_*` match exact replay in O(1) time.
-        let round_ticks = body
-            .before
-            .wrapping_add(body.after)
-            .wrapping_add(exit.as_ref().map_or(0, |e| e.before.wrapping_add(e.after)));
-        host.stretch(&body);
-        if let Some(exit) = &exit {
-            host.stretch(exit);
-        }
+        let round_ticks = round.before.wrapping_add(round.after);
+        host.stretch(&round);
         if owed >= 2 {
             let extra = round_ticks.wrapping_mul(owed - 2);
             if extra != 0 {
@@ -903,40 +893,54 @@ fn hand_over<H: IrHost + FastMem>(c: &mut Ctx, block: &Block, all: &[Event], sec
                     *used_ptr = (*used_ptr).wrapping_add(extra);
                 }
             }
-            host.stretch(&body);
-            if let Some(exit) = &exit {
-                host.stretch(exit);
-            }
+            host.stretch(&round);
         }
         return;
     }
     for _ in 0..owed {
-        host.stretch(&body);
-        if let Some(exit) = &exit {
-            host.stretch(exit);
-        }
+        host.stretch(&round);
     }
 }
 
-/// The run the summary at `lo` describes, as `flush_thunk` hands it over.
-fn summarised<'b>(block: &'b Block, all: &[Event], lo: u64) -> Option<Stretch<'b>> {
-    let Some(&Event::Head {
-        before,
-        after,
-        count,
-        last,
-        ..
-    }) = all.get(lo as usize)
-    else {
+/// One self-link round's whole event range collapsed into a single
+/// [`Stretch`], across every flush region it contains. The block's boundary
+/// records are consecutive by construction, so a round that flushes more
+/// than one region is still one stretch as far as the host's boundary cells
+/// are concerned.
+fn round_stretch<'b>(block: &'b Block, all: &[Event]) -> Option<Stretch<'b>> {
+    let mut total = 0u64;
+    let mut before = 0u16;
+    let mut count = 0u32;
+    let mut last = 0u32;
+    for event in all {
+        match *event {
+            Event::Head { .. } => {}
+            Event::Charge(ticks) => {
+                total = total.checked_add(u64::from(ticks))?;
+            }
+            Event::Boundary { mark, ticks, .. } => {
+                if count != 0 && mark != last + 1 {
+                    return None;
+                }
+                before = u16::try_from(total).ok()?;
+                count = count.checked_add(1)?;
+                last = mark;
+                total = total.checked_add(u64::from(ticks))?;
+            }
+        }
+    }
+    if count == 0 {
         return None;
-    };
+    }
+    let after = u16::try_from(total - u64::from(before)).ok()?;
     let head = block.marks().get(..=last as usize)?;
     let [.., mark] = head else {
         return None;
     };
-    let earlier = match head {
-        [.., earlier, _] if count > 1 => Some(earlier),
-        _ => None,
+    let earlier = if count > 1 {
+        head.get(head.len().wrapping_sub(2))
+    } else {
+        None
     };
     Some(Stretch::new(
         u64::from(before),
