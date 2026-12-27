@@ -311,7 +311,8 @@ fn a_refused_block_is_not_offered_to_the_backend_again() {
         "this test needs an op the backend refuses"
     );
     let mut d =
-        Dispatcher::new().with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
+        Dispatcher::new().eager()
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
     let mut host = Host::default();
     let run = d.run(&mut Refused, &mut host, 0x1000, 40).expect("runs");
     assert_eq!((run.blocks, run.insns), (40, 40));
@@ -326,7 +327,8 @@ fn a_refused_block_is_not_offered_to_the_backend_again() {
     );
 
     // And a different backend is asked afresh.
-    let mut d = d.with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
+    let mut d = d.eager()
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
     d.run(&mut Refused, &mut host, 0x1000, 40).expect("runs");
     assert_eq!(d.backend().expect("attached above").stats().refused, 2);
 }
@@ -348,7 +350,8 @@ fn a_compiled_block_charges_exactly_what_an_interpreted_one_charges() {
         .expect("runs");
 
     let mut compiled =
-        Dispatcher::new().with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
+        Dispatcher::new().eager()
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
     let mut hc = Host::default();
     let b = compiled
         .run(&mut chain(4, 0x1010), &mut hc, 0x1000, 97)
@@ -614,6 +617,7 @@ fn a_compiled_run_never_leaves_at_an_exit_boundary_either() {
             .expect("runs");
 
         let mut compiled = Dispatcher::with_cache(BlockCache::with_capacity(64))
+            .eager()
             .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
         let mut hc = Host::within(allowance);
         let b = compiled
@@ -688,7 +692,8 @@ fn a_compiled_block_leaves_at_exactly_the_boundary_the_interpreter_leaves_at() {
             .expect("runs");
 
         let mut compiled =
-            Dispatcher::new().with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
+            Dispatcher::new().eager()
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
         let mut hc = Host::within(allowance);
         let b = compiled
             .run(&mut traces(), &mut hc, 0x1000, 10)
@@ -730,6 +735,7 @@ fn a_compiled_chain_leaves_where_an_interpreted_chain_leaves() {
             .expect("runs");
 
         let mut compiled = Dispatcher::with_cache(BlockCache::with_capacity(64))
+            .eager()
             .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
         let mut hc = Host::within(allowance);
         let b = compiled
@@ -788,7 +794,8 @@ fn a_raised_exit_flag_stops_a_compiled_run_within_one_block_too() {
     let flag = ExitFlag::default();
     let mut d = Dispatcher::new()
         .with_exit_flag(flag.clone())
-        .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
+        .eager()
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
     let mut f = Traces {
         insns: 64,
         leave_at: None,
@@ -931,7 +938,8 @@ impl<H: ?Sized> Frontend<H> for Writer {
 #[test]
 fn a_compiled_chain_past_its_first_block_never_returns_to_this_loop() {
     let mut d = Dispatcher::with_cache(BlockCache::with_capacity(64))
-        .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
+        .eager()
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
     let mut f = chain(4, 0x1010);
     let mut h = Host::default();
     // Once round to lift and compile the four blocks.
@@ -970,7 +978,8 @@ fn a_raised_exit_flag_stops_a_linked_chain_at_the_next_boundary() {
     let flag = ExitFlag::default();
     let mut d = Dispatcher::with_cache(BlockCache::with_capacity(64))
         .with_exit_flag(flag.clone())
-        .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
+        .eager()
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
     let mut f = Gate {
         chain: chain(4, 0x1010),
         seen: Vec::new(),
@@ -1048,7 +1057,8 @@ fn a_block_that_writes_into_its_successors_page_is_not_linked_to_it() {
     let a = interpreted.run(&mut fi, &mut hi, 0x1000, 12).expect("runs");
 
     let mut d = Dispatcher::with_cache(BlockCache::with_capacity(64))
-        .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
+        .eager()
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
     let mut f = Writer { translated: 0 };
     let mut h = Host::default();
     let b = d.run(&mut f, &mut h, 0x1000, 12).expect("runs");
@@ -1125,7 +1135,8 @@ fn a_block_that_writes_into_its_own_page_is_never_a_links_predecessor() {
     let a = interpreted.run(&mut fi, &mut hi, 0x1000, 12).expect("runs");
 
     let mut d = Dispatcher::with_cache(BlockCache::with_capacity(64))
-        .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
+        .eager()
+            .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
     let mut f = Own { translated: 0 };
     let mut h = Host::default();
     let b = d.run(&mut f, &mut h, 0x1000, 12).expect("runs");
@@ -1220,6 +1231,7 @@ fn a_chain_whose_exits_store_their_own_slots_goes_where_the_interpreter_goes() {
         let a = interpreted.run(&mut fi, &mut hi, 0x1000, 64).expect("runs");
 
         let mut d = Dispatcher::with_cache(BlockCache::with_capacity(64))
+            .eager()
             .with_backend(crate::host::Engine::new().expect("a W^X code buffer"));
         let mut f = chain(4, 0x1010);
         let mut h = Direct {
@@ -1271,7 +1283,7 @@ fn a_code_buffer_reset_under_a_running_chain_is_never_jumped_into() {
         .expect("runs");
 
     let engine = crate::host::Engine::with_capacity(4096).expect("a W^X code buffer");
-    let mut d = Dispatcher::with_cache(BlockCache::with_capacity(256)).with_backend(engine);
+    let mut d = Dispatcher::with_cache(BlockCache::with_capacity(256)).eager().with_backend(engine);
     let mut h = Host::default();
     let b = d
         .run(&mut Writer { translated: 0 }, &mut h, 0x1000, 400)
@@ -1652,6 +1664,7 @@ mod jumping {
 
     fn compiled() -> Dispatcher {
         Dispatcher::with_cache(BlockCache::with_capacity(64))
+            .eager()
             .with_backend(crate::host::Engine::new().expect("a W^X code buffer"))
     }
 
@@ -2082,6 +2095,7 @@ mod fast_loop {
         };
         let interpreted = run(Dispatcher::with_cache(BlockCache::with_capacity(8)));
         let compiled = run(Dispatcher::with_cache(BlockCache::with_capacity(8))
+            .eager()
             .with_backend(crate::host::Engine::new().expect("a W^X code buffer")));
         assert_eq!(compiled, interpreted);
     }

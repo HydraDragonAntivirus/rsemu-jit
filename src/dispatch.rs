@@ -995,6 +995,15 @@ impl Dispatcher {
     ))]
     #[cfg_attr(docsrs, doc(cfg(any(feature = "jit-x86", feature = "jit-arm64"))))]
     #[must_use]
+    /// Compile blocks on their first execution instead of after
+    /// [`crate::cache::TIER_UP`] of them — see [`BlockCache::eager`]. For
+    /// tests that assert on the compiled path.
+    #[must_use]
+    pub fn eager(mut self) -> Dispatcher {
+        self.cache = self.cache.eager();
+        self
+    }
+
     pub fn with_backend(mut self, engine: Engine) -> Dispatcher {
         self.backend = Some(engine);
         // What the last backend would not take says nothing about this one.
@@ -1376,16 +1385,22 @@ impl Dispatcher {
                 ..
             } = self;
             if let Some(engine) = backend.as_mut() {
-                let block = cache
+                // Not hot yet: interpret this run. A block executed once — an
+                // unpacker's freshly written payload, say — costs far more to
+                // compile than to interpret, and nothing will run that
+                // machine code again.
+                let live_code = cache.code(id).filter(|c| engine.is_live(*c));
+                let compile_now = live_code.is_none() && !cache.refused(id) && cache.hot(id);
+                let temps = cache
                     .block(id)
-                    .expect("a block just found or just inserted is resident");
-                let temps = block.temp_count();
+                    .expect("a block just found or just inserted is resident")
+                    .temp_count();
                 let mut refused = false;
-                let code = match cache.code(id).filter(|c| engine.is_live(*c)) {
+                let code = match live_code {
                     Some(code) => Some(code),
                     // Asked once already, and the answer is a property of the
                     // block.
-                    None if cache.refused(id) => None,
+                    None if !compile_now => None,
                     None => {
                         // For the host this block is about to run against:
                         // one that keeps its slots in an array is compiled
@@ -1436,6 +1451,9 @@ impl Dispatcher {
                             );
                             engine.set_fast_store(fs);
                         }
+                        let block = cache
+                            .block(id)
+                            .expect("a block just found or just inserted is resident");
                         match engine.compile(block) {
                             Ok(code) => Some(code),
                             // A refusal is not an error — the block is

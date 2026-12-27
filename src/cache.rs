@@ -129,6 +129,12 @@ pub struct CodeRef {
     pub event_count: u32,
 }
 
+/// How many executions a block needs before a backend is asked to compile it.
+///
+/// Two: one run proves nothing (an unpacker's payload is executed once and
+/// rewritten), a second says the block is part of a loop.
+pub const TIER_UP: u32 = 2;
+
 /// How many successors one block may be chained to.
 ///
 /// Two: the taken and not-taken sides of a conditional branch, which is the
@@ -190,6 +196,10 @@ struct Slot {
     /// A property of the block, so it lives and dies with the slot exactly as
     /// [`Slot::code`] does. See [`BlockCache::set_refused`].
     refused: bool,
+    /// How many times this block has been executed, saturating at
+    /// [`Slot::HOT`]. What makes a block worth a backend's compile time: one
+    /// that runs once costs more to compile than to interpret.
+    runs: u32,
 }
 
 /// What a [`BlockCache`] has been asked to do.
@@ -253,6 +263,9 @@ pub struct BlockCache {
     capacity: usize,
     epoch: Epoch,
     stats: CacheStats,
+    /// How many executions a block needs before a backend is asked to compile
+    /// it; [`TIER_UP`] unless a caller says otherwise.
+    tier_up: u32,
 }
 
 /// How many blocks a cache holds before it starts evicting.
@@ -295,6 +308,7 @@ impl BlockCache {
             capacity,
             epoch: Epoch::default(),
             stats: CacheStats::default(),
+            tier_up: TIER_UP,
         }
     }
 
@@ -303,6 +317,15 @@ impl BlockCache {
     #[must_use]
     pub fn stats(&self) -> CacheStats {
         self.stats
+    }
+
+    /// Compile a block on its first execution rather than after [`TIER_UP`]
+    /// of them. For tests that assert on the compiled path and for a caller
+    /// that knows its guest runs each block once.
+    #[must_use]
+    pub fn eager(mut self) -> BlockCache {
+        self.tier_up = 1;
+        self
     }
 
     /// How many blocks are resident.
@@ -431,6 +454,7 @@ impl BlockCache {
             preds: Vec::new(),
             code: None,
             refused: false,
+            runs: 0,
         };
         let id = match self.free.pop() {
             Some(i) => {
@@ -490,6 +514,29 @@ impl BlockCache {
             .filter(|s| s.stamp == id.stamp)
         {
             slot.code = Some(code);
+        }
+    }
+
+    /// Count one execution of `id`, and answer whether it is hot enough to be
+    /// worth compiling.
+    ///
+    /// A block that runs once is cheaper to interpret than to compile: on a
+    /// real PE workload a compile is half a millisecond against tens of
+    /// microseconds of interpretation, and an unpacker's generated code runs
+    /// once and is thrown away. Tiering on the count keeps that first
+    /// execution from paying for machine code nothing will run again.
+    #[inline]
+    pub fn hot(&mut self, id: BlockId) -> bool {
+        if let Some(slot) = self
+            .slots
+            .get_mut(id.slot as usize)
+            .and_then(Option::as_mut)
+            .filter(|s| s.stamp == id.stamp)
+        {
+            slot.runs = slot.runs.saturating_add(1);
+            slot.runs >= self.tier_up
+        } else {
+            false
         }
     }
 
