@@ -51,7 +51,8 @@ use alloc::vec;
 use crate::cache::BlockId;
 
 /// How many entries a table has. A power of two.
-pub(crate) const ENTRIES: usize = 1024;
+/// Sized to fit comfortably in L1d cache (256 × 88 B ≈ 22 KiB).
+pub(crate) const ENTRIES: usize = 256;
 
 /// One successor a chain has entered: where its code is, and what a step
 /// sets in the context for it.
@@ -85,6 +86,25 @@ pub(crate) struct Jump {
     pub(crate) id: Option<BlockId>,
 }
 
+/// Compact 64-byte (one cache line) jump entry probed directly by generated
+/// machine code in `chain_pad`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FastJump {
+    pub(crate) pc: u64,          // 0
+    pub(crate) generation: u64,  // 8
+    pub(crate) target: u64,      // 16
+    pub(crate) block: u64,       // 24
+    pub(crate) events: u64,      // 32
+    pub(crate) event_count: u64, // 40
+    pub(crate) entry_pc: u64,    // 48
+    pub(crate) note: u64,        // 56
+}
+
+const _: () = assert!(::core::mem::size_of::<FastJump>() == 64);
+
+pub(crate) type FastTable = Box<[FastJump; ENTRIES]>;
+
 /// A table's storage. Boxed whole, so that an index masked to its length
 /// needs no bounds test on the path every jump takes.
 pub(crate) type Table = Box<[Jump; ENTRIES]>;
@@ -95,6 +115,8 @@ pub(crate) type Table = Box<[Jump; ENTRIES]>;
 pub(crate) struct Jumps {
     /// `None` for a chain whose host does not jump.
     table: Option<Table>,
+    /// Cache-line aligned mirror of `table` probed directly by generated code.
+    fast: Option<FastTable>,
     generation: u64,
     /// How many more blocks the chain may enter without a step, as of its
     /// last one ([`Chain::link_budget`](crate::Chain::link_budget)).
@@ -128,6 +150,7 @@ impl Jumps {
     pub(crate) fn off() -> Jumps {
         Jumps {
             table: None,
+            fast: None,
             generation: 0,
             budget: 0,
             jumped: 0,
@@ -148,8 +171,14 @@ impl Jumps {
                 Err(_) => unreachable!("a slice of `ENTRIES` entries is a table"),
             }
         });
+        let fast_entries: Box<[FastJump]> = vec![FastJump::default(); ENTRIES].into_boxed_slice();
+        let fast = match fast_entries.try_into() {
+            Ok(t) => Some(t),
+            Err(_) => unreachable!("a slice of `ENTRIES` entries is a fast table"),
+        };
         Jumps {
             table: Some(table),
+            fast,
             generation,
             budget,
             jumped: 0,
@@ -157,6 +186,26 @@ impl Jumps {
             last: 0,
             fill: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn fast_ptr(&self) -> *const u8 {
+        match &self.fast {
+            Some(f) => f.as_ptr().cast::<u8>(),
+            None => ::core::ptr::null(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
+    pub(crate) fn add_pending(&mut self, blocks: u64, insns: u64, last_pc: u64) {
+        self.jumped = self.jumped.wrapping_add(blocks);
+        self.insns = self.insns.wrapping_add(insns);
+        self.last = index(last_pc);
     }
 
     /// The storage back, and a generation no entry in it carries.
@@ -221,12 +270,26 @@ impl Jumps {
         };
         let generation = self.generation;
         if let Some(table) = &mut self.table {
-            table[index(pc)] = Jump {
+            let at = index(pc);
+            let e = Jump {
                 pc,
                 key,
                 generation,
                 ..entry()
             };
+            table[at] = e;
+            if let Some(fast) = &mut self.fast {
+                fast[at] = FastJump {
+                    pc: e.pc,
+                    generation: e.generation,
+                    target: e.target,
+                    block: e.block,
+                    events: e.events,
+                    event_count: e.event_count,
+                    entry_pc: e.entry_pc,
+                    note: e.note,
+                };
+            }
         }
     }
 }

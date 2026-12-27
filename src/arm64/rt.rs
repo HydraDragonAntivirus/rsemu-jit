@@ -843,6 +843,17 @@ impl Engine {
             linked_insns: 0,
             resume: 0,
             fast_loaded: 0,
+            fast_jump_table: ::core::ptr::null(),
+            fast_jump_gen: 0,
+            fast_jump_budget: 0,
+            fast_jump_pending: 0,
+            fast_jump_insns: 0,
+            fast_jump_last_pc: 0,
+            fast_jump_dirty_off: 0,
+            fast_jump_frame_off: 0,
+            fast_jump_used_off: 0,
+            fast_jump_limit_off: 0,
+            fast_jump_pc_off: 0,
         };
         // Links only under a chain, which is what counts them.
         if links.is_some() {

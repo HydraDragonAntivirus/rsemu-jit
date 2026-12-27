@@ -187,8 +187,8 @@ impl Context {
 /// with two `mov`s. [`FastSet`] publishes the shift and the offsets; the test
 /// `the_entry_layout_a_code_generator_bakes_in_is_the_one_rust_built` asserts
 /// they still agree.
-#[repr(C)]
 #[derive(Debug, Clone, Copy)]
+#[repr(C)]
 struct Entry {
     /// `page | context | VALID`, or [`Entry::EMPTY`].
     ///
@@ -227,6 +227,10 @@ struct Entry {
     /// The region's byte order, so a hit assembles the value the way the slow
     /// path would.
     endian: Endian,
+    /// Non-zero when a store to this page has already been marked dirty in the
+    /// backing `RamStore` and host dirty log and is known not to be a code page
+    /// (allowing generated code to skip `vt::FAST_STORE`).
+    settled: u8,
 }
 
 impl Entry {
@@ -247,6 +251,7 @@ impl Entry {
             addend: 0,
             store: Entry::SLOW,
             endian: Endian::Little,
+            settled: 0,
         }
     }
 }
@@ -698,6 +703,7 @@ impl Tlb {
             addend,
             store: index,
             endian,
+            settled: 0,
         }
     }
 
@@ -846,6 +852,13 @@ impl Tlb {
         Some(self.phys[index] | (addr & PAGE_MASK))
     }
 
+    /// Record whether a store entry has already been settled for fast stores.
+    #[inline]
+    pub fn set_store_settled(&mut self, addr: u64, settled: bool) {
+        let index = self.index(addr);
+        self.sets[set_of(AccessKind::Store)][index].settled = u8::from(settled);
+    }
+
     /// This set and this world, in the shape [`FastMem`] publishes.
     ///
     /// [`FastMem`]: crate::FastMem
@@ -982,6 +995,9 @@ impl FastSet {
     /// Byte offset of the host addend within an entry. Zero means *no inline
     /// path for this page*, which a backend tests for.
     pub const HOST: u64 = 8;
+    /// Byte offset of the settled-store flag within an entry (offset 29 in
+    /// `Entry`'s trailing padding).
+    pub const SETTLED: u64 = 29;
 }
 
 /// What a probe found.

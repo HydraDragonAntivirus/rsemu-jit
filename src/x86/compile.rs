@@ -870,7 +870,7 @@ pub fn compile_ticking_fast(
     fast_load: Option<(u64, i32)>,
     fast_store: Option<(u64, i32, i32, i32)>,
 ) -> Result<Compiled, Refusal> {
-    let mut compiler = Compiler::new(block, regs, slots, defer)?;
+    let mut compiler = Compiler::new(block, regs, slots, defer, fast_load.map_or(1, |(c, _)| c))?;
     compiler.exit_policy = exits;
     compiler.links = links;
     compiler.ticks = ticks;
@@ -1028,7 +1028,12 @@ impl Plan {
 /// points at no record. Refused here rather than replayed as a charge of zero
 /// or a boundary that never happens: the interpreter reports such a block as
 /// an error, and the two engines have to agree about that too.
-fn plan(block: &Block, in_place: &[bool], deferred: &[bool]) -> Result<Plan, Refusal> {
+fn plan(
+    block: &Block,
+    in_place: &[bool],
+    deferred: &[bool],
+    load_clocks: u64,
+) -> Result<Plan, Refusal> {
     let insts = block.insts();
     let n = insts.len();
     let mut target = vec![false; n];
@@ -1050,7 +1055,7 @@ fn plan(block: &Block, in_place: &[bool], deferred: &[bool]) -> Result<Plan, Ref
             // own, in its place, which the hit path leaves to the region's
             // flush and the slow path replays up to and skips.
             access[i] = Some(events.len() as u32);
-            events.push(Event::Charge(1));
+            events.push(Event::Charge(load_clocks));
             continue;
         }
         // A slot read made in place is not a call and lets the host observe
@@ -1450,6 +1455,9 @@ struct Compiler<'a> {
     /// The calls the flushes made in place fall back to, emitted past the
     /// block's last instruction.
     stubs: Vec<Stub>,
+    /// Straight-line region tracking for eliminating redundant stores to
+    /// `ctx.committed`.
+    committed_set: bool,
 }
 
 /// The out-of-line half of a flush made in place: the branches that reach
@@ -1530,6 +1538,7 @@ impl<'a> Compiler<'a> {
         regs: Regs,
         slots: Slots,
         defer: bool,
+        load_clocks: u64,
     ) -> Result<Compiler<'a>, Refusal> {
         // A temporary's frame slot is reached with a 32-bit displacement.
         if block
@@ -1597,7 +1606,7 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
-        let plan = plan(block, &in_place, &deferred)?;
+        let plan = plan(block, &in_place, &deferred, load_clocks)?;
         let consts = constants(block);
         let alloc = match regs {
             Regs::Frame => Allocation::none(block),
@@ -1664,6 +1673,7 @@ impl<'a> Compiler<'a> {
             fast_load: None,
             fast_store: None,
             stubs: Vec::new(),
+            committed_set: false,
         })
     }
 
@@ -1702,6 +1712,10 @@ impl<'a> Compiler<'a> {
                 && link.and_then(|l| l.cond).is_none_or(|c| c.br != at)
             {
                 self.flush(lo, hi);
+                self.committed_set = false;
+            }
+            if self.branches.iter().any(|&(_, target)| target == at) {
+                self.committed_set = false;
             }
             self.starts.push(self.asm.here());
             self.inst(at, inst)?;
@@ -1786,6 +1800,101 @@ impl<'a> Compiler<'a> {
     /// and a load: five instructions once per block exit.
     fn chain_pad(&mut self) {
         self.asm.mov_mr(Reg::Rbx, off::OUT_STATUS, Reg::Rax);
+        // Inline cache-line FastJump probe for EXIT (0), GOTO (1), LOOKUP (2):
+        // avoids the Rust `jump_thunk` call on hot block-to-block transitions.
+        self.asm.alu_ri(Alu::Cmp, Reg::Rax, status::LOOKUP as i32);
+        let slow_status = self.asm.jcc(Cc::A);
+        self.asm.alu_mi(Alu::Cmp, Reg::Rbx, off::PUBLISHED, 0);
+        let slow_unpub = self.asm.jcc(Cc::E);
+        self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::FAST_JUMP_TABLE);
+        self.asm.test_rr(Reg::Rsi, Reg::Rsi);
+        let slow_table = self.asm.jcc(Cc::E);
+        self.asm.mov_rm(Reg::Rcx, Reg::Rbx, off::FAST_JUMP_BUDGET);
+        self.asm.test_rr(Reg::Rcx, Reg::Rcx);
+        let slow_budget = self.asm.jcc(Cc::E);
+        // Guard: host.used < host.limit && byte [host + dirty_off] == 0.
+        self.asm.mov_rm(Reg::Rdi, Reg::Rbx, off::HOST);
+        self.asm.mov_rr(Reg::Rdx, Reg::Rdi);
+        self.asm.alu_rm(Alu::Add, Reg::Rdx, Reg::Rbx, off::FAST_JUMP_USED_OFF);
+        self.asm.mov_rm(Reg::Rax, Reg::Rdx, 0);
+        self.asm.mov_rr(Reg::Rdx, Reg::Rdi);
+        self.asm.alu_rm(Alu::Add, Reg::Rdx, Reg::Rbx, off::FAST_JUMP_LIMIT_OFF);
+        self.asm.alu_rm(Alu::Cmp, Reg::Rax, Reg::Rdx, 0);
+        let slow_limit = self.asm.jcc(Cc::Ae);
+        self.asm.mov_rr(Reg::Rdx, Reg::Rdi);
+        self.asm.alu_rm(Alu::Add, Reg::Rdx, Reg::Rbx, off::FAST_JUMP_DIRTY_OFF);
+        self.asm.cmp_mi8(Reg::Rdx, 0, 0);
+        let slow_dirty = self.asm.jcc(Cc::Ne);
+        // Load target PC: slots[pc_slot] for status::EXIT (0), else OUT_PC.
+        self.asm.alu_mi(Alu::Cmp, Reg::Rbx, off::OUT_STATUS, 0);
+        let exit_pc = self.asm.jcc(Cc::E);
+        self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::OUT_PC);
+        let have_pc = self.asm.jmp();
+        self.asm.bind(exit_pc);
+        self.asm.mov_rm(Reg::Rdx, Reg::Rbx, off::SLOTS);
+        self.asm.alu_rm(Alu::Add, Reg::Rdx, Reg::Rbx, off::FAST_JUMP_PC_OFF);
+        self.asm.mov_rm(Reg::Rax, Reg::Rdx, 0);
+        self.asm.bind(have_pc);
+        // Index: ((pc >> 1) ^ (pc >> 11)) & 255, stride = 64 (FastJump).
+        self.asm.mov_rr(Reg::Rdx, Reg::Rax);
+        self.asm.shift_ri(Shift::Shr, Reg::Rdx, 1);
+        self.asm.mov_rr(Reg::Rcx, Reg::Rax);
+        self.asm.shift_ri(Shift::Shr, Reg::Rcx, 11);
+        self.asm.alu_rr(Alu::Xor, Reg::Rdx, Reg::Rcx);
+        self.asm.alu_ri(Alu::And, Reg::Rdx, 255);
+        self.asm.shift_ri(Shift::Shl, Reg::Rdx, 6);
+        self.asm.alu_rr(Alu::Add, Reg::Rsi, Reg::Rdx);
+        // Verify entry.pc == pc && entry.generation == fast_jump_gen.
+        self.asm.alu_rm(Alu::Cmp, Reg::Rax, Reg::Rsi, 0);
+        let slow_pc = self.asm.jcc(Cc::Ne);
+        self.asm.mov_rm(Reg::Rcx, Reg::Rbx, off::FAST_JUMP_GEN);
+        self.asm.alu_rm(Alu::Cmp, Reg::Rcx, Reg::Rsi, 8);
+        let slow_gen = self.asm.jcc(Cc::Ne);
+        // HIT: update host.frame, Ctx metadata, counters, and jump to target.
+        self.asm.mov_rr(Reg::Rdx, Reg::Rdi);
+        self.asm.alu_rm(Alu::Add, Reg::Rdx, Reg::Rbx, off::FAST_JUMP_FRAME_OFF);
+        self.asm.mov_rm(Reg::Rcx, Reg::Rsi, 56);
+        self.asm.mov_mr(Reg::Rdx, 0, Reg::Rcx);
+        self.asm.mov_rm(Reg::Rcx, Reg::Rsi, 24);
+        self.asm.mov_mr(Reg::Rbx, off::BLOCK, Reg::Rcx);
+        self.asm.mov_rm(Reg::Rcx, Reg::Rsi, 32);
+        self.asm.mov_mr(Reg::Rbx, off::EVENTS, Reg::Rcx);
+        self.asm.mov_rm(Reg::Rcx, Reg::Rsi, 40);
+        self.asm.mov_mr(Reg::Rbx, off::EVENT_COUNT, Reg::Rcx);
+        self.asm.mov_rm(Reg::Rcx, Reg::Rsi, 48);
+        self.asm.mov_mr(Reg::Rbx, off::BOUNDARY_PC, Reg::Rcx);
+        // retired = boundaries.saturating_sub(1)
+        self.asm.mov_rm(Reg::Rcx, Reg::Rbx, off::BOUNDARIES);
+        self.asm.test_rr(Reg::Rcx, Reg::Rcx);
+        let no_sub = self.asm.jcc(Cc::E);
+        self.asm.alu_ri(Alu::Sub, Reg::Rcx, 1);
+        self.asm.bind(no_sub);
+        self.asm.alu_mr(Alu::Add, Reg::Rbx, off::FAST_JUMP_INSNS, Reg::Rcx);
+        self.asm.alu_mi(Alu::Add, Reg::Rbx, off::FAST_JUMP_PENDING, 1);
+        self.asm.mov_mr(Reg::Rbx, off::FAST_JUMP_LAST_PC, Reg::Rax);
+        self.asm.alu_mi(Alu::Sub, Reg::Rbx, off::FAST_JUMP_BUDGET, 1);
+        self.asm.alu_mi(Alu::Add, Reg::Rbx, off::BLOCKS_RUN, 1);
+        self.asm.mov_mi(Reg::Rbx, off::TICKS, 0);
+        self.asm.mov_mi(Reg::Rbx, off::RETIRED, 0);
+        self.asm.mov_mi(Reg::Rbx, off::BOUNDARIES, 0);
+        self.asm.mov_mi(Reg::Rbx, off::MARK, -1);
+        self.asm.mov_mi(Reg::Rbx, off::COMMITTED, 0);
+        self.asm.mov_mi(Reg::Rbx, off::LINK_ROOM, -1);
+        self.asm.mov_mi(Reg::Rbx, off::RESUME, 0);
+        self.asm.mov_rm(Reg::Rcx, Reg::Rsi, 16);
+        self.asm.jmp_r(Reg::Rcx);
+        for f in [
+            slow_status,
+            slow_unpub,
+            slow_table,
+            slow_budget,
+            slow_limit,
+            slow_dirty,
+            slow_pc,
+            slow_gen,
+        ] {
+            self.asm.bind(f);
+        }
         self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::CHAIN);
         self.asm.test_rr(Reg::Rax, Reg::Rax);
         let off_ = self.asm.jcc(Cc::E);
@@ -1881,12 +1990,24 @@ impl<'a> Compiler<'a> {
         }) {
             return false;
         }
-        if record.live.iter().any(|&(slot, _)| publish(slot.0)) {
-            self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::SLOTS);
-        }
+        let mut need_store = false;
+        let is_identity = |slot: u16, temp: Temp| -> bool {
+            self.block.insts().iter().any(|i| {
+                i.op == Opcode::GET_SLOT
+                    && i.dst == Some(temp)
+                    && (i.aux & 0xffff) as u16 == slot
+            })
+        };
         for &(slot, temp) in &record.live {
             if !publish(slot.0) {
                 continue;
+            }
+            if is_identity(slot.0, temp) {
+                continue;
+            }
+            if !need_store {
+                self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::SLOTS);
+                need_store = true;
             }
             // The frame cell rather than `load_temp`: see the third condition.
             self.asm.mov_rm(Reg::Rax, Reg::R12, Self::frame(temp));
@@ -3288,13 +3409,39 @@ impl<'a> Compiler<'a> {
         // more than one boundary retires the one before `last` with no access
         // of its own, and a range of one retires what the host still had open.
         // `whole.prev` is `Some` exactly when there was one.
+        let (has_deferred_in_last, has_deferred_in_prev) = {
+            let mut last_d = false;
+            let mut prev_d = false;
+            let mut cur_mark: Option<u32> = None;
+            let last_mark = u32::try_from(whole.last).ok();
+            let prev_mark = last_mark.and_then(|m| m.checked_sub(1));
+            for (i, inst) in self.block.insts().iter().enumerate() {
+                if inst.op == Opcode::INSN_START {
+                    cur_mark = Some(inst.aux);
+                } else if let Some((l, _)) = self.plan.access[i]
+                    && l == lo
+                {
+                    if cur_mark == last_mark {
+                        last_d = true;
+                    } else if whole.prev.is_some() && cur_mark == prev_mark {
+                        prev_d = true;
+                    }
+                }
+            }
+            (last_d, prev_d)
+        };
         match whole.prev {
             Some(prev) => {
                 let (value, ok) = prev.map_or((0, 0), |end| (end, 1));
-                self.asm.mov_ri(Reg::Rcx, value);
-                self.asm.mov_mr(Reg::Rax, cells.end(), Reg::Rcx);
+                if let Ok(v) = i32::try_from(value) {
+                    self.asm.mov_mi(Reg::Rax, cells.end(), v);
+                } else {
+                    self.asm.mov_ri(Reg::Rcx, value);
+                    self.asm.mov_mr(Reg::Rax, cells.end(), Reg::Rcx);
+                }
                 self.asm.mov_mi(Reg::Rax, cells.end_ok(), ok);
-                self.asm.mov_mi(Reg::Rax, cells.end_access(), 0);
+                self.asm
+                    .mov_mi(Reg::Rax, cells.end_access(), i32::from(has_deferred_in_prev));
             }
             None => {
                 self.asm.mov_rm(Reg::Rcx, Reg::Rax, cells.cur_end());
@@ -3306,16 +3453,25 @@ impl<'a> Compiler<'a> {
             }
         }
         let (value, ok) = whole.end.map_or((0, 0), |end| (end, 1));
-        self.asm.mov_ri(Reg::Rcx, value);
-        self.asm.mov_mr(Reg::Rax, cells.cur_end(), Reg::Rcx);
+        if let Ok(v) = i32::try_from(value) {
+            self.asm.mov_mi(Reg::Rax, cells.cur_end(), v);
+        } else {
+            self.asm.mov_ri(Reg::Rcx, value);
+            self.asm.mov_mr(Reg::Rax, cells.cur_end(), Reg::Rcx);
+        }
         self.asm.mov_mi(Reg::Rax, cells.cur_end_ok(), ok);
-        self.asm.mov_mi(Reg::Rax, cells.cur_access(), 0);
+        self.asm
+            .mov_mi(Reg::Rax, cells.cur_access(), i32::from(has_deferred_in_last));
         self.asm
             .alu_mi(Alu::Add, Reg::Rbx, off::BOUNDARIES, i32::from(whole.count));
         self.asm.mov_mi(Reg::Rbx, off::MARK, whole.last);
         self.asm.mov_mi(Reg::Rbx, off::PUBLISHED, 0);
-        self.asm.mov_ri(Reg::Rax, whole.pc);
-        self.asm.mov_mr(Reg::Rbx, off::BOUNDARY_PC, Reg::Rax);
+        if let Ok(pc) = i32::try_from(whole.pc) {
+            self.asm.mov_mi(Reg::Rbx, off::BOUNDARY_PC, pc);
+        } else {
+            self.asm.mov_ri(Reg::Rax, whole.pc);
+            self.asm.mov_mr(Reg::Rbx, off::BOUNDARY_PC, Reg::Rax);
+        }
         self.asm
             .mov_mi(Reg::Rbx, off::COMMITTED, i32::from(whole.after != 0));
         self.ticked = true;
@@ -4360,12 +4516,19 @@ impl<'a> Compiler<'a> {
             self.asm
                 .alu_mi(Alu::Or, Reg::Rbx, off::FAST_LOADED, 1i32 << nth);
         }
+        if let Some((_, (_, bus_locked_off))) = self.ticks.zip(self.fast_load) {
+            self.asm.mov_rm(Reg::Rdx, Reg::Rbx, off::HOST);
+            self.asm.mov_mi(Reg::Rdx, bus_locked_off, 0);
+        }
         self.bump(off::FAST_HITS);
         let joined = self.asm.jmp();
 
         for f in slow {
             self.asm.bind(f);
         }
+        // `vt::FLUSH_TO` may leave `committed` unset if it stopped early,
+        // and the slow path leaves the host state modified.
+        self.committed_set = false;
         // The address, parked across the replay: the allocator was told of
         // the load's call, not of one ahead of reading its operand.
         self.asm.mov_mr(Reg::Rsp, PARKED, Reg::Rax);
@@ -4449,59 +4612,45 @@ impl<'a> Compiler<'a> {
 
         // A store commits before it is attempted, because whether the fault it
         // may take is restartable depends on whether anything has been seen.
-        self.asm.mov_mi(Reg::Rbx, off::COMMITTED, 1);
+        if !self.committed_set {
+            self.asm.mov_mi(Reg::Rbx, off::COMMITTED, 1);
+            self.committed_set = true;
+        }
 
         let mut slow: Vec<Fixup> = Vec::new();
         let mut joined: Option<Fixup> = None;
         if Self::inlinable(&mem) {
             self.load_temp(Reg::Rax, addr);
             slow = self.probe(off::ST_BASE, off::ST_MASK, off::ST_TAG, bytes);
-            // The guest address is the thunk's first argument and `rax` is
-            // about to hold the value, so it goes to the stack slot the
-            // prologue reserved rather than to a callee-saved register the
-            // allocator now owns; see `PARKED`.
-            self.asm.mov_mr(Reg::Rsp, PARKED, Reg::Rax);
-            self.load_temp(Reg::Rax, value);
-            // The bytes, and only the bytes: `store_trunc` writes the width the
-            // guest asked for, so a neighbouring guest byte another device is
-            // reading is never disturbed — and the high bits of the value are
-            // discarded by the instruction rather than by a mask ahead of it.
-            //
-            // The slow path *does* mask, and the asymmetry is not an oversight:
-            // there the value is handed to
-            // [`IrHost::store`](rsemu_ir::IrHost::store), whose contract says
-            // it arrives already truncated to the access width, and a host is
-            // entitled to rely on that. Here the only consumer is the `mov`.
-            self.asm.store_trunc(Reg::Rdx, 0, Reg::Rax, bytes);
-            if let (Some(cells), Some((clocks, bus_locked_off, last_vpage_off, last_tag_off))) =
+            // Keep `addr` in `rax` and load `value` into `rsi` so the common
+            // cache-hit path avoids spilling/reloading `addr` via `[rsp + PARKED]`.
+            self.load_temp(Reg::Rsi, value);
+            self.asm.store_trunc(Reg::Rdx, 0, Reg::Rsi, bytes);
+            if let (Some(cells), Some((clocks, bus_locked_off, _, _))) =
                 (self.ticks, self.fast_store)
                 && let Ok(clocks) = i32::try_from(clocks)
             {
-                // Repeated store to the cached page/tag skips `vt::FAST_STORE`.
+                // Single-byte check on the store TLB entry's `settled` flag
+                // (offset 29 in `Entry`'s padding). When set, the page is
+                // already dirty-logged and non-code, so `vt::FAST_STORE` is skipped.
+                self.asm.cmp_mi8(Reg::Rcx, FastSet::SETTLED as i32, 0);
+                let miss_settled = self.asm.jcc(Cc::E);
                 self.asm.mov_rm(Reg::Rsi, Reg::Rbx, off::HOST);
-                self.asm.mov_rm(Reg::Rax, Reg::Rsp, PARKED);
-                self.asm.alu_ri(Alu::And, Reg::Rax, (!PAGE_MASK) as i64 as i32);
-                self.asm.alu_rm(Alu::Cmp, Reg::Rax, Reg::Rsi, last_vpage_off);
-                let miss_page = self.asm.jcc(Cc::Ne);
-                self.asm.mov_rm(Reg::Rax, Reg::Rbx, off::ST_TAG);
-                self.asm.alu_rm(Alu::Cmp, Reg::Rax, Reg::Rsi, last_tag_off);
-                let miss_tag = self.asm.jcc(Cc::Ne);
                 self.asm.alu_mi(Alu::Add, Reg::Rsi, cells.used(), clocks);
                 self.asm.mov_mi(Reg::Rsi, cells.cur_access(), 1);
                 self.asm.mov_mi(Reg::Rsi, bus_locked_off, 0);
                 self.bump(off::FAST_WRITES);
                 let hit_done = self.asm.jmp();
-                self.asm.bind(miss_page);
-                self.asm.bind(miss_tag);
+                self.asm.bind(miss_settled);
                 self.ctx_to_rdi();
-                self.asm.mov_rm(Reg::Rsi, Reg::Rsp, PARKED);
+                self.asm.mov_rr(Reg::Rsi, Reg::Rax);
                 self.asm.mov_ri(Reg::Rdx, bytes);
                 self.call(vt::FAST_STORE);
                 self.bump(off::FAST_WRITES);
                 self.asm.bind(hit_done);
             } else {
                 self.ctx_to_rdi();
-                self.asm.mov_rm(Reg::Rsi, Reg::Rsp, PARKED);
+                self.asm.mov_rr(Reg::Rsi, Reg::Rax);
                 self.asm.mov_ri(Reg::Rdx, bytes);
                 self.call(vt::FAST_STORE);
                 self.bump(off::FAST_WRITES);

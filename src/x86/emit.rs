@@ -329,6 +329,14 @@ impl Asm {
         self.byte(value);
     }
 
+    /// `cmp byte [base + disp], imm8`.
+    pub fn cmp_mi8(&mut self, base: Reg, disp: i32, value: u8) {
+        self.rex(false, 0, base.high());
+        self.byte(0x80);
+        self.modrm_mem(7, base, disp);
+        self.byte(value);
+    }
+
     /// A zero-extending load of `bytes` bytes from `[base + disp]`.
     ///
     /// One, two and four use `MOVZX`/32-bit `MOV`, all of which clear the upper
@@ -430,6 +438,13 @@ impl Asm {
         self.byte(0x81);
         self.modrm_mem(op as u8, base, disp);
         self.imm32(value);
+    }
+
+    /// `op [base + disp], src`, 64-bit — the `r/m, r` direction.
+    pub fn alu_mr(&mut self, op: Alu, base: Reg, disp: i32, src: Reg) {
+        self.rex(true, src.high(), base.high());
+        self.byte((op as u8) * 8 + 1);
+        self.modrm_mem(src.low(), base, disp);
     }
 
     /// `op dst, [base + disp]`, 64-bit — the `r, r/m` direction.

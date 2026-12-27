@@ -395,6 +395,17 @@ fn a_range_taken_whole_leaves_what_walking_it_leaves() {
             linked_insns: 0,
             resume: 0,
             fast_loaded: 0,
+            fast_jump_table: ::core::ptr::null(),
+            fast_jump_gen: 0,
+            fast_jump_budget: 0,
+            fast_jump_pending: 0,
+            fast_jump_insns: 0,
+            fast_jump_last_pc: 0,
+            fast_jump_dirty_off: 0,
+            fast_jump_frame_off: 0,
+            fast_jump_used_off: 0,
+            fast_jump_limit_off: 0,
+            fast_jump_pc_off: 0,
         };
         let mut stopped = None;
         for (i, &(lo, hi)) in ranges.iter().enumerate() {

@@ -586,6 +586,23 @@ pub trait FastMem {
         let _ = note;
     }
 
+    /// Whether a [`FastMem::jump_key`] hit guarantees that [`FastMem::mem_plans`]
+    /// are unchanged from the current context (so `jump_thunk` may skip
+    /// calling `mem_plans()` when both plan bases are already populated).
+    fn jump_keeps_plans(&self) -> bool {
+        false
+    }
+
+    /// Optional inline jump-safety guard for direct block-to-block jumps in
+    /// generated code: returns `(dirty_flag_ptr, frame_ptr)` when a
+    /// [`FastMem::jump_key`] hit depends only on `used < limit` (from
+    /// [`FastMem::tick_plan`]), `*dirty_flag_ptr == 0`, and periodic
+    /// re-validation by `jump_thunk`. `jump_taken(note)` is replaced by
+    /// writing `note` to `*frame_ptr`.
+    fn fast_jump_plan(&mut self) -> Option<(*const u8, *mut u64)> {
+        None
+    }
+
     /// Where this host counts its ticks, if a backend may hand it a
     /// stretch of bookkeeping by adding to the count itself.
     ///

@@ -374,6 +374,29 @@ pub struct Ctx {
     /// and handed to the host when the run ends at a fault
     /// ([`FastMem::fast_loads`]).
     pub fast_loaded: u64,
+    /// Inline cache-line-aligned jump table (`FastJump[ENTRIES]`) probed
+    /// directly by generated code in `chain_pad`, or null when disabled.
+    pub fast_jump_table: *const u8,
+    /// Current `Jumps::generation` matching `fast_jump_table`.
+    pub fast_jump_gen: u64,
+    /// Remaining inline jumps allowed before falling back to `jump_thunk`.
+    pub fast_jump_budget: u64,
+    /// Inline jumps taken since the last settle in `jump_thunk`/`chain_thunk`.
+    pub fast_jump_pending: u64,
+    /// Guest instructions retired by blocks left via inline jumps.
+    pub fast_jump_insns: u64,
+    /// Guest PC of the most recent inline jump (for `Jumps::settle`).
+    pub fast_jump_last_pc: u64,
+    /// Byte offset from `host` to the `u8` dirty flag (`store_may_hit_code`).
+    pub fast_jump_dirty_off: i64,
+    /// Byte offset from `host` to the `u64` frame field.
+    pub fast_jump_frame_off: i64,
+    /// Byte offset from `host` to the `u64` tick counter (`used`).
+    pub fast_jump_used_off: i64,
+    /// Byte offset from `host` to the `u64` tick limit (`limit`).
+    pub fast_jump_limit_off: i64,
+    /// Byte offset into `slots` (`pc_slot * 8`) for `status::EXIT` targets.
+    pub fast_jump_pc_off: i64,
 }
 
 /// [`Ctx::link_room`] before the host has been asked.
@@ -458,6 +481,34 @@ pub mod off {
     pub const RESUME: i32 = 328;
     /// [`Ctx::fast_loaded`](super::Ctx::fast_loaded).
     pub const FAST_LOADED: i32 = 336;
+    /// [`Ctx::block`](super::Ctx::block).
+    pub const BLOCK: i32 = 24;
+    /// [`Ctx::events`](super::Ctx::events).
+    pub const EVENTS: i32 = 176;
+    /// [`Ctx::event_count`](super::Ctx::event_count).
+    pub const EVENT_COUNT: i32 = 184;
+    /// [`Ctx::fast_jump_table`](super::Ctx::fast_jump_table).
+    pub const FAST_JUMP_TABLE: i32 = 344;
+    /// [`Ctx::fast_jump_gen`](super::Ctx::fast_jump_gen).
+    pub const FAST_JUMP_GEN: i32 = 352;
+    /// [`Ctx::fast_jump_budget`](super::Ctx::fast_jump_budget).
+    pub const FAST_JUMP_BUDGET: i32 = 360;
+    /// [`Ctx::fast_jump_pending`](super::Ctx::fast_jump_pending).
+    pub const FAST_JUMP_PENDING: i32 = 368;
+    /// [`Ctx::fast_jump_insns`](super::Ctx::fast_jump_insns).
+    pub const FAST_JUMP_INSNS: i32 = 376;
+    /// [`Ctx::fast_jump_last_pc`](super::Ctx::fast_jump_last_pc).
+    pub const FAST_JUMP_LAST_PC: i32 = 384;
+    /// [`Ctx::fast_jump_dirty_off`](super::Ctx::fast_jump_dirty_off).
+    pub const FAST_JUMP_DIRTY_OFF: i32 = 392;
+    /// [`Ctx::fast_jump_frame_off`](super::Ctx::fast_jump_frame_off).
+    pub const FAST_JUMP_FRAME_OFF: i32 = 400;
+    /// [`Ctx::fast_jump_used_off`](super::Ctx::fast_jump_used_off).
+    pub const FAST_JUMP_USED_OFF: i32 = 408;
+    /// [`Ctx::fast_jump_limit_off`](super::Ctx::fast_jump_limit_off).
+    pub const FAST_JUMP_LIMIT_OFF: i32 = 416;
+    /// [`Ctx::fast_jump_pc_off`](super::Ctx::fast_jump_pc_off).
+    pub const FAST_JUMP_PC_OFF: i32 = 424;
 }
 
 /// The offsets the flush made in place writes through, asserted: the other
@@ -474,6 +525,22 @@ const _: () = {
     assert!(offset_of!(Ctx, published) == off::PUBLISHED as usize);
     assert!(offset_of!(Ctx, committed) == off::COMMITTED as usize);
     assert!(offset_of!(Ctx, resume) == off::RESUME as usize);
+    assert!(offset_of!(Ctx, block) == off::BLOCK as usize);
+    assert!(offset_of!(Ctx, events) == off::EVENTS as usize);
+    assert!(offset_of!(Ctx, event_count) == off::EVENT_COUNT as usize);
+    assert!(offset_of!(Ctx, blocks_run) == off::BLOCKS_RUN as usize);
+    assert!(offset_of!(Ctx, link_room) == off::LINK_ROOM as usize);
+    assert!(offset_of!(Ctx, fast_jump_table) == off::FAST_JUMP_TABLE as usize);
+    assert!(offset_of!(Ctx, fast_jump_gen) == off::FAST_JUMP_GEN as usize);
+    assert!(offset_of!(Ctx, fast_jump_budget) == off::FAST_JUMP_BUDGET as usize);
+    assert!(offset_of!(Ctx, fast_jump_pending) == off::FAST_JUMP_PENDING as usize);
+    assert!(offset_of!(Ctx, fast_jump_insns) == off::FAST_JUMP_INSNS as usize);
+    assert!(offset_of!(Ctx, fast_jump_last_pc) == off::FAST_JUMP_LAST_PC as usize);
+    assert!(offset_of!(Ctx, fast_jump_dirty_off) == off::FAST_JUMP_DIRTY_OFF as usize);
+    assert!(offset_of!(Ctx, fast_jump_frame_off) == off::FAST_JUMP_FRAME_OFF as usize);
+    assert!(offset_of!(Ctx, fast_jump_used_off) == off::FAST_JUMP_USED_OFF as usize);
+    assert!(offset_of!(Ctx, fast_jump_limit_off) == off::FAST_JUMP_LIMIT_OFF as usize);
+    assert!(offset_of!(Ctx, fast_jump_pc_off) == off::FAST_JUMP_PC_OFF as usize);
 };
 
 /// The direct-link thunk: what a block calls at its exit instead of returning.
@@ -1286,6 +1353,13 @@ where
         // Asked of the host's type, so that for one that keeps no jump
         // table none of this is here at all.
         let jumping = host_of::<H>(c).jumps();
+        if jumping && c.fast_jump_pending != 0 {
+            ctl.jumps.add_pending(
+                ::core::mem::take(&mut c.fast_jump_pending),
+                ::core::mem::take(&mut c.fast_jump_insns),
+                c.fast_jump_last_pc,
+            );
+        }
         if jumping && let Some((blocks, insns, id)) = ctl.jumps.settle() {
             chain.jumped(blocks, insns, id);
         }
@@ -1442,6 +1516,13 @@ where
         'step: {
             let c = ctx(raw);
             let ctl = &mut *c.chain_ctl.cast::<Ctl>();
+            if c.fast_jump_pending != 0 {
+                ctl.jumps.add_pending(
+                    ::core::mem::take(&mut c.fast_jump_pending),
+                    ::core::mem::take(&mut c.fast_jump_insns),
+                    c.fast_jump_last_pc,
+                );
+            }
             // The chain's own count: this block is one more, and a step
             // here would end the chain on it (or on its exit flag, which is
             // a budget of none).
@@ -1472,30 +1553,79 @@ where
             let Some(e) = ctl.jumps.take(pc, key, retired) else {
                 break 'step;
             };
+            let (e_block, e_events, e_event_count, e_note, e_entry_pc, e_target) = (
+                e.block,
+                e.events,
+                e.event_count,
+                e.note,
+                e.entry_pc,
+                e.target,
+            );
             // What `chain_thunk` does around a step that goes on, for the
             // block the step would have gone on to.
-            c.block = e.block as *const Block;
-            c.events = e.events as *const Event;
-            c.event_count = e.event_count;
+            c.block = e_block as *const Block;
+            c.events = e_events as *const Event;
+            c.event_count = e_event_count;
             let host = host_of::<H>(c);
-            host.jump_taken(e.note);
-            let (plan, stores) = host.mem_plans();
-            c.tlb_base = plan.map_or(::core::ptr::null(), |p| p.set.base);
-            c.tlb_mask = plan.map_or(0, |p| p.set.mask);
-            c.tag_bits = plan.map_or(0, |p| p.tag);
-            c.st_base = stores.map_or(::core::ptr::null(), |p| p.set.base);
-            c.st_mask = stores.map_or(0, |p| p.set.mask);
-            c.st_tag = stores.map_or(0, |p| p.tag);
+            host.jump_taken(e_note);
+            if !host.jump_keeps_plans() || c.tlb_base.is_null() || c.st_base.is_null() {
+                let (plan, stores) = host.mem_plans();
+                c.tlb_base = plan.map_or(::core::ptr::null(), |p| p.set.base);
+                c.tlb_mask = plan.map_or(0, |p| p.set.mask);
+                c.tag_bits = plan.map_or(0, |p| p.tag);
+                c.st_base = stores.map_or(::core::ptr::null(), |p| p.set.base);
+                c.st_mask = stores.map_or(0, |p| p.set.mask);
+                c.st_tag = stores.map_or(0, |p| p.tag);
+            }
             c.ticks = 0;
             c.retired = 0;
             c.boundaries = 0;
-            c.boundary_pc = e.entry_pc;
+            c.boundary_pc = e_entry_pc;
             c.mark = -1;
             c.committed = 0;
             c.blocks_run = c.blocks_run.wrapping_add(1);
             c.link_room = LINK_UNASKED;
             c.resume = 0;
-            return e.target;
+            // Arm inline fast-jump table when supported and budget remains.
+            let pc_off = {
+                let chain = &*ctl.chain.cast::<Chain<'_, F, H>>();
+                i64::from(chain.pc_slot().0) * 8
+            };
+            let remain = ctl
+                .jumps
+                .budget
+                .saturating_sub(ctl.jumps.pending().wrapping_add(c.linked))
+                .min(4096);
+            c.fast_jump_table = ::core::ptr::null();
+            if remain > 0
+                && !c.slots.is_null()
+                && host.jump_keeps_plans()
+                && !c.tlb_base.is_null()
+                && !c.st_base.is_null()
+                && let Some((dirty_ptr, frame_ptr)) = host.fast_jump_plan()
+                && let Some(tp) = host.tick_plan()
+            {
+                let base = (&raw const *host).cast::<u8>() as usize;
+                let off_of = |p: usize| -> Option<i64> {
+                    p.checked_sub(base).and_then(|d| i64::try_from(d).ok())
+                };
+                if let (Some(dirty_off), Some(frame_off), Some(used_off), Some(limit_off)) = (
+                    off_of(dirty_ptr as usize),
+                    off_of(frame_ptr.cast::<u8>() as usize),
+                    off_of(tp.used.cast::<u8>() as usize),
+                    off_of(tp.limit.cast::<u8>() as usize),
+                ) {
+                    c.fast_jump_dirty_off = dirty_off;
+                    c.fast_jump_frame_off = frame_off;
+                    c.fast_jump_used_off = used_off;
+                    c.fast_jump_limit_off = limit_off;
+                    c.fast_jump_pc_off = pc_off;
+                    c.fast_jump_gen = ctl.jumps.generation();
+                    c.fast_jump_budget = remain;
+                    c.fast_jump_table = ctl.jumps.fast_ptr();
+                }
+            }
+            return e_target;
         }
         chain_thunk::<F, H>(raw)
     }
@@ -2214,6 +2344,17 @@ impl Engine {
             linked_insns: 0,
             resume: 0,
             fast_loaded: 0,
+            fast_jump_table: ::core::ptr::null(),
+            fast_jump_gen: 0,
+            fast_jump_budget: 0,
+            fast_jump_pending: 0,
+            fast_jump_insns: 0,
+            fast_jump_last_pc: 0,
+            fast_jump_dirty_off: 0,
+            fast_jump_frame_off: 0,
+            fast_jump_used_off: 0,
+            fast_jump_limit_off: 0,
+            fast_jump_pc_off: 0,
         };
         // Links only under a chain, which is what counts them.
         if links.is_some() {

@@ -278,6 +278,28 @@ pub struct Ctx {
     /// The x86 backend's served-load mask (`jit::x86::rt::Ctx::fast_loaded`);
     /// always zero here, for the reason [`Ctx::resume`] gives.
     pub fast_loaded: u64,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_*` fields; unused on arm64.
+    pub fast_jump_table: *const u8,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_gen`.
+    pub fast_jump_gen: u64,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_budget`.
+    pub fast_jump_budget: u64,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_pending`.
+    pub fast_jump_pending: u64,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_insns`.
+    pub fast_jump_insns: u64,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_last_pc`.
+    pub fast_jump_last_pc: u64,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_dirty_off`.
+    pub fast_jump_dirty_off: i64,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_frame_off`.
+    pub fast_jump_frame_off: i64,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_used_off`.
+    pub fast_jump_used_off: i64,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_limit_off`.
+    pub fast_jump_limit_off: i64,
+    /// Mirror of `jit::x86::rt::Ctx::fast_jump_pc_off`.
+    pub fast_jump_pc_off: i64,
 }
 
 /// [`Ctx::link_room`] before the host has been asked.
