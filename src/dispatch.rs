@@ -978,6 +978,15 @@ impl Dispatcher {
         }
     }
 
+    /// Compile blocks on their first execution instead of after
+    /// [`crate::cache::TIER_UP`] of them — see [`BlockCache::eager`]. For
+    /// tests that assert on the compiled path.
+    #[must_use]
+    pub fn eager(mut self) -> Dispatcher {
+        self.cache = self.cache.eager();
+        self
+    }
+
     /// The same dispatcher, compiling blocks with `engine` where it can.
     ///
     /// A block the engine refuses runs on [`Interp`](rsemu_ir::Interp), and
@@ -995,15 +1004,6 @@ impl Dispatcher {
     ))]
     #[cfg_attr(docsrs, doc(cfg(any(feature = "jit-x86", feature = "jit-arm64"))))]
     #[must_use]
-    /// Compile blocks on their first execution instead of after
-    /// [`crate::cache::TIER_UP`] of them — see [`BlockCache::eager`]. For
-    /// tests that assert on the compiled path.
-    #[must_use]
-    pub fn eager(mut self) -> Dispatcher {
-        self.cache = self.cache.eager();
-        self
-    }
-
     pub fn with_backend(mut self, engine: Engine) -> Dispatcher {
         self.backend = Some(engine);
         // What the last backend would not take says nothing about this one.
