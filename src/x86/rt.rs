@@ -147,6 +147,10 @@ pub enum Event {
     /// `charge(0)`, a second charge for one guest instruction, or one with a
     /// flush point in between. See [`Event::Boundary::ticks`].
     Charge(u64),
+    /// The charge of a load made with its bookkeeping deferred. A hit is no
+    /// call, so whoever replays this also tells the host an access was made
+    /// ([`FastMem::deferred_access`](crate::FastMem::deferred_access)).
+    Load(u64),
     /// [`IrHost::insn_start`], by index into [`Block::marks`], and the charge
     /// that follows it.
     Boundary {
@@ -208,6 +212,20 @@ pub enum Event {
         /// summary.
         last: u32,
     },
+}
+
+/// Whether a flush range holds a deferred load for the instruction its last
+/// boundary *ended*, and for the one that boundary left *open*, in that order.
+pub(super) fn deferred_accesses(range: &[Event]) -> (bool, bool) {
+    let (mut ended, mut open) = (false, false);
+    for event in range {
+        match event {
+            Event::Load(_) => open = true,
+            Event::Boundary { .. } => (ended, open) = (open, false),
+            Event::Charge(_) | Event::Head { .. } => {}
+        }
+    }
+    (ended, open)
 }
 
 /// The sixteen bytes this type's own documentation promises, asserted.
@@ -858,6 +876,17 @@ unsafe extern "sysv64" fn flush_thunk<H: IrHost + FastMem>(
                 u64::from(after),
                 u64::from(count),
             ));
+            // A stretch has no accesses in it, so it has just cleared what
+            // the deferred loads of this range are owed.
+            let end = (hi as usize).min(all.len());
+            let range = all.get(lo as usize..end).unwrap_or(&[]);
+            let (ended, open) = deferred_accesses(range);
+            if ended {
+                host_of::<H>(c).deferred_access(true);
+            }
+            if open {
+                host_of::<H>(c).deferred_access(false);
+            }
             return 0;
         }
         replay::<H>(raw, lo, hi)
@@ -962,10 +991,14 @@ fn hand_over<H: IrHost + FastMem>(
             }
             host.stretch(&round);
         }
-        return;
+    } else {
+        for _ in 0..owed {
+            host.stretch(&round);
+        }
     }
-    for _ in 0..owed {
-        host.stretch(&round);
+    // As after `flush_thunk`'s whole range: the last stretch cleared this.
+    if deferred_accesses(all).0 {
+        host.deferred_access(true);
     }
 }
 
@@ -982,7 +1015,7 @@ fn round_stretch<'b>(block: &'b Block, all: &[Event]) -> Option<Stretch<'b>> {
     for event in all {
         match *event {
             Event::Head { .. } => {}
-            Event::Charge(ticks) => {
+            Event::Charge(ticks) | Event::Load(ticks) => {
                 total = total.checked_add(u64::from(ticks))?;
             }
             Event::Boundary { mark, ticks, .. } => {
@@ -1119,6 +1152,13 @@ unsafe fn replay<H: IrHost + FastMem>(raw: *mut c_void, lo: u64, hi: u64) -> u64
                 // A summary of what follows, which this loop is about to
                 // walk instead.
                 Event::Head { .. } => {}
+                Event::Load(ticks) => {
+                    c.ticks = c.ticks.wrapping_add(ticks);
+                    c.committed = 1;
+                    let host = host_of::<H>(c);
+                    host.charge(ticks);
+                    host.deferred_access(false);
+                }
                 Event::Charge(ticks) => {
                     // The context first, then the host — and the order is
                     // *unobservable*, which is worth writing down because a

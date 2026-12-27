@@ -488,6 +488,14 @@ pub trait FastMem {
         false
     }
 
+    /// For a host that [`defers_loads`](FastMem::defers_loads): a region's
+    /// flush passed a deferred load, so a guest instruction made an access.
+    /// `ended` says it is the instruction the last boundary closed, rather
+    /// than the one still open. Default: ignored.
+    fn deferred_access(&mut self, ended: bool) {
+        let _ = ended;
+    }
+
     /// For a host that [`defers_loads`](FastMem::defers_loads), at a run
     /// that ends at a fault: which loads of the faulting guest instruction
     /// generated code served, a bit each by the load's place among the

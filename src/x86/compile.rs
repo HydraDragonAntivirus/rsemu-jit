@@ -385,7 +385,7 @@ use rsemu_ir::{
 };
 
 use super::emit::{Alu, Asm, Cc, Fixup, Reg, Shift};
-use super::rt::{Event, off, status, vt};
+use super::rt::{Event, deferred_accesses, off, status, vt};
 
 /// Why a block was not compiled.
 ///
@@ -1055,7 +1055,7 @@ fn plan(
             // own, in its place, which the hit path leaves to the region's
             // flush and the slow path replays up to and skips.
             access[i] = Some(events.len() as u32);
-            events.push(Event::Charge(load_clocks));
+            events.push(Event::Load(load_clocks));
             continue;
         }
         // A slot read made in place is not a call and lets the host observe
@@ -1218,8 +1218,10 @@ fn summary(range: &[Event]) -> Option<Event> {
     let (mut count, mut last) = (0u16, 0u32);
     for event in range {
         match *event {
-            Event::Charge(0) | Event::Head { .. } => return None,
-            Event::Charge(ticks) => total = total.checked_add(u16::try_from(ticks).ok()?)?,
+            Event::Charge(0) | Event::Load(0) | Event::Head { .. } => return None,
+            Event::Charge(ticks) | Event::Load(ticks) => {
+                total = total.checked_add(u16::try_from(ticks).ok()?)?;
+            }
             Event::Boundary { mark, exit, ticks } => {
                 if count != 0 && mark.checked_sub(1) != Some(last) {
                     return None;
@@ -2879,7 +2881,7 @@ impl<'a> Compiler<'a> {
         let mut round_ticks = 0u32;
         for event in &self.plan.events[..hi_at as usize] {
             match *event {
-                Event::Charge(t) => {
+                Event::Charge(t) | Event::Load(t) => {
                     round_ticks = round_ticks.checked_add(u32::try_from(t).ok()?)?;
                 }
                 Event::Boundary { ticks, .. } => {
@@ -3409,27 +3411,7 @@ impl<'a> Compiler<'a> {
         // more than one boundary retires the one before `last` with no access
         // of its own, and a range of one retires what the host still had open.
         // `whole.prev` is `Some` exactly when there was one.
-        let (has_deferred_in_last, has_deferred_in_prev) = {
-            let mut last_d = false;
-            let mut prev_d = false;
-            let mut cur_mark: Option<u32> = None;
-            let last_mark = u32::try_from(whole.last).ok();
-            let prev_mark = last_mark.and_then(|m| m.checked_sub(1));
-            for (i, inst) in self.block.insts().iter().enumerate() {
-                if inst.op == Opcode::INSN_START {
-                    cur_mark = Some(inst.aux);
-                } else if let Some((l, _)) = self.plan.access[i]
-                    && l == lo
-                {
-                    if cur_mark == last_mark {
-                        last_d = true;
-                    } else if whole.prev.is_some() && cur_mark == prev_mark {
-                        prev_d = true;
-                    }
-                }
-            }
-            (last_d, prev_d)
-        };
+        let (ended, open) = deferred_accesses(&self.plan.events[lo as usize..hi as usize]);
         match whole.prev {
             Some(prev) => {
                 let (value, ok) = prev.map_or((0, 0), |end| (end, 1));
@@ -3441,15 +3423,19 @@ impl<'a> Compiler<'a> {
                 }
                 self.asm.mov_mi(Reg::Rax, cells.end_ok(), ok);
                 self.asm
-                    .mov_mi(Reg::Rax, cells.end_access(), i32::from(has_deferred_in_prev));
+                    .mov_mi(Reg::Rax, cells.end_access(), i32::from(ended));
             }
             None => {
                 self.asm.mov_rm(Reg::Rcx, Reg::Rax, cells.cur_end());
                 self.asm.mov_mr(Reg::Rax, cells.end(), Reg::Rcx);
                 self.asm.mov_rm(Reg::Rcx, Reg::Rax, cells.cur_end_ok());
                 self.asm.mov_mr(Reg::Rax, cells.end_ok(), Reg::Rcx);
-                self.asm.mov_rm(Reg::Rcx, Reg::Rax, cells.cur_access());
-                self.asm.mov_mr(Reg::Rax, cells.end_access(), Reg::Rcx);
+                if ended {
+                    self.asm.mov_mi(Reg::Rax, cells.end_access(), 1);
+                } else {
+                    self.asm.mov_rm(Reg::Rcx, Reg::Rax, cells.cur_access());
+                    self.asm.mov_mr(Reg::Rax, cells.end_access(), Reg::Rcx);
+                }
             }
         }
         let (value, ok) = whole.end.map_or((0, 0), |end| (end, 1));
@@ -3461,7 +3447,7 @@ impl<'a> Compiler<'a> {
         }
         self.asm.mov_mi(Reg::Rax, cells.cur_end_ok(), ok);
         self.asm
-            .mov_mi(Reg::Rax, cells.cur_access(), i32::from(has_deferred_in_last));
+            .mov_mi(Reg::Rax, cells.cur_access(), i32::from(open));
         self.asm
             .alu_mi(Alu::Add, Reg::Rbx, off::BOUNDARIES, i32::from(whole.count));
         self.asm.mov_mi(Reg::Rbx, off::MARK, whole.last);
